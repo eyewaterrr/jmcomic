@@ -50,10 +50,12 @@ CREATE TABLE IF NOT EXISTS jobs (
     run_after INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    batch_id INTEGER
+    batch_id INTEGER,
+    progress_data TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS picks (
     jm_id INTEGER PRIMARY KEY,
+    channel_id INTEGER NOT NULL DEFAULT 0,
     msg_ids TEXT NOT NULL,
     file_size INTEGER NOT NULL,
     sha256 TEXT NOT NULL,
@@ -144,10 +146,27 @@ class DB:
 
     # ---- 迁移 ----
     def _migrate(self):
-        if "batch_id" not in self._columns("jobs"):
-            self.conn.execute("ALTER TABLE jobs ADD COLUMN batch_id INTEGER")
         if "msg_id" in self._columns("chapters"):
             self._migrate_v3()
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if "batch_id" not in self._columns("jobs"):
+                self.conn.execute("ALTER TABLE jobs ADD COLUMN batch_id INTEGER")
+            if "progress_data" not in self._columns("jobs"):
+                self.conn.execute("ALTER TABLE jobs ADD COLUMN progress_data TEXT NOT NULL DEFAULT ''")
+            if "channel_id" not in self._columns("picks"):
+                self.conn.execute("ALTER TABLE picks ADD COLUMN channel_id INTEGER NOT NULL DEFAULT 0")
+            if not self._one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='jobs_active_unique'"):
+                # 优先保留正在执行的任务，同状态保留最早的一条。
+                self.conn.execute("""
+                    UPDATE jobs SET status='failed', error='迁移时合并重复任务', updated_at=?
+                    WHERE id IN (SELECT id FROM (
+                        SELECT id, ROW_NUMBER() OVER (
+                            PARTITION BY kind, jm_id ORDER BY status='running' DESC, id
+                        ) AS n FROM jobs WHERE status IN ('queued', 'running')
+                    ) WHERE n>1)""", (_now(),))
+                self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_unique ON jobs(kind, jm_id) "
+                                  "WHERE status IN ('queued', 'running')")
         if not self.get_meta("schema"):
             self.set_meta("schema", SCHEMA_VERSION)
 
@@ -302,16 +321,20 @@ class DB:
             out[r["jm_id"]]["picking"] = True
         return out
 
+    def upsert_chapter(self, photo_id: int, jm_id: int, sort: int, title: str, page_count: int = 0):
+        """只更新这一章。目录没给页数时保留原值，尺寸始终保留。"""
+        self.conn.execute(
+            "INSERT INTO chapters(photo_id, jm_id, sort, title, page_count, updated_at) VALUES(?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(photo_id) DO UPDATE SET jm_id=excluded.jm_id, sort=excluded.sort, title=excluded.title, "
+            "page_count=COALESCE(NULLIF(excluded.page_count, 0), chapters.page_count), updated_at=excluded.updated_at",
+            (photo_id, jm_id, sort, title, page_count, _now()))
+
     def upsert_chapters(self, jm_id: int, chapters: list[dict]):
         """更新章节序号和标题；已知的页数和每页尺寸保留。JM 那边去掉的章节一并删掉。"""
         with self.conn:
             self.conn.execute("BEGIN")
             for c in chapters:
-                self.conn.execute(
-                    "INSERT INTO chapters(photo_id, jm_id, sort, title, updated_at) VALUES(?, ?, ?, ?, ?) "
-                    "ON CONFLICT(photo_id) DO UPDATE SET jm_id=excluded.jm_id, sort=excluded.sort, "
-                    "title=excluded.title, updated_at=excluded.updated_at",
-                    (c["photo_id"], jm_id, c["sort"], c["title"], _now()))
+                self.upsert_chapter(c["photo_id"], jm_id, c["sort"], c["title"])
             keep = [c["photo_id"] for c in chapters]
             marks = ",".join("?" * len(keep))
             self.conn.execute(f"DELETE FROM chapters WHERE jm_id=? AND photo_id NOT IN ({marks})", (jm_id, *keep))
@@ -321,6 +344,10 @@ class DB:
 
     def chapter(self, photo_id: int):
         return self._one("SELECT * FROM chapters WHERE photo_id=?", photo_id)
+
+    def resolve_jm_id(self, jm_id: int) -> int:
+        row = self._one("SELECT jm_id FROM chapters WHERE photo_id=?", jm_id)
+        return row["jm_id"] if row else jm_id
 
     def set_chapter_pages(self, photo_id: int, page_count: int):
         self.conn.execute("UPDATE chapters SET page_count=? WHERE photo_id=?", (page_count, photo_id))
@@ -341,11 +368,24 @@ class DB:
         return self._one("SELECT * FROM picks WHERE jm_id=?", jm_id)
 
     def add_pick(self, jm_id: int, msg_ids: list[int], file_size: int, sha256: str, user_id: int,
-                 added_at: int | None = None):
+                 added_at: int | None = None, channel_id: int = 0):
         self.conn.execute(
-            "INSERT OR REPLACE INTO picks(jm_id, msg_ids, file_size, sha256, user_id, added_at) VALUES(?, ?, ?, ?, ?, ?)",
-            (jm_id, ",".join(map(str, msg_ids)), file_size, sha256, user_id, added_at or _now()),
+            "INSERT OR REPLACE INTO picks(jm_id, msg_ids, file_size, sha256, user_id, added_at, channel_id) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (jm_id, ",".join(map(str, msg_ids)), file_size, sha256, user_id, added_at or _now(), channel_id),
         )
+
+    def trim_pick(self, pick, processed: int, channel_id: int):
+        """保留尚未处理的帖子。请求 Telegram 期间若记录被替换，不能动新记录。"""
+        remaining = pick["msg_ids"].split(",")[processed:]
+        where = "WHERE jm_id=? AND channel_id=? AND msg_ids=? AND added_at=?"
+        args = (pick["jm_id"], pick["channel_id"], pick["msg_ids"], pick["added_at"])
+        if remaining:
+            hashes = pick["sha256"].split(",")[processed:]
+            self.conn.execute("UPDATE picks SET msg_ids=?, sha256=?, channel_id=? " + where,
+                              (",".join(remaining), ",".join(hashes), channel_id, *args))
+        else:
+            self.conn.execute("DELETE FROM picks " + where, args)
 
     def remove_pick(self, jm_id: int) -> list[int]:
         """删除精选记录，返回要在精选频道里删除的消息 ID。"""
@@ -420,6 +460,17 @@ class DB:
             "INSERT OR IGNORE INTO folder_items(folder_id, jm_id, added_at) VALUES(?, ?, ?)",
             (folder_id, jm_id, _now()),
         )
+
+    def redirect_favorites(self, requested: int, jm_id: int) -> bool:
+        """先批量收藏、后取到详情时，把章节号下的收藏合并到作品。"""
+        if requested == jm_id or not self._one("SELECT 1 FROM folder_items WHERE jm_id=?", requested):
+            return False
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.ensure_album_stub(jm_id)
+            self.conn.execute("UPDATE OR IGNORE folder_items SET jm_id=? WHERE jm_id=?", (jm_id, requested))
+            self.conn.execute("DELETE FROM folder_items WHERE jm_id=?", (requested,))
+        return True
 
     def album_folders(self, user_id: int, jm_id: int):
         return self._all(
@@ -498,15 +549,19 @@ class DB:
     def add_job(self, kind: str, jm_id: int, user_id: int, chat_id: int | None,
                 msg_id: int | None = None) -> tuple[int, bool]:
         """返回 (任务 ID, 是否新建)。同一作品同类任务未完成时不重复建。"""
-        row = self.active_job(kind, jm_id)
-        if row:
-            return row["id"], False
-        cur = self.conn.execute(
-            "INSERT INTO jobs(kind, jm_id, user_id, status, chat_id, msg_id, created_at, updated_at) "
-            "VALUES(?, ?, ?, 'queued', ?, ?, ?, ?)",
-            (kind, jm_id, user_id, chat_id, msg_id, _now(), _now()),
-        )
-        return cur.lastrowid, True
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.execute(
+                    "INSERT INTO jobs(kind, jm_id, user_id, status, chat_id, msg_id, created_at, updated_at) "
+                    "VALUES(?, ?, ?, 'queued', ?, ?, ?, ?)",
+                    (kind, jm_id, user_id, chat_id, msg_id, _now(), _now()))
+            except sqlite3.IntegrityError:
+                row = self.active_job(kind, jm_id)
+                if not row:
+                    raise
+                return row["id"], False
+            return cur.lastrowid, True
 
     def job(self, job_id: int):
         return self._one("SELECT * FROM jobs WHERE id=?", job_id)
@@ -515,6 +570,35 @@ class DB:
         return self._one(
             "SELECT * FROM jobs WHERE kind=? AND jm_id=? AND status IN ('queued', 'running')", kind, jm_id
         )
+
+    def failed_publish(self, jm_id: int):
+        return self._one("SELECT * FROM jobs WHERE kind='publish' AND jm_id=? AND status='failed' "
+                         "AND progress_data!='' ORDER BY id DESC LIMIT 1", jm_id)
+
+    def clear_checkpoint(self, job) -> bool:
+        cur = self.conn.execute(
+            "UPDATE jobs SET progress_data='', updated_at=? WHERE id=? AND status='failed' AND progress_data=? "
+            "AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind='publish' AND jm_id=? AND status IN ('queued','running')) "
+            "AND NOT EXISTS (SELECT 1 FROM picks WHERE jm_id=?)",
+            (_now(), job["id"], job["progress_data"], job["jm_id"], job["jm_id"]))
+        return cur.rowcount == 1
+
+    def bind_publish(self, job_id: int, jm_id: int):
+        """按真实作品号认领任务及上一条失败任务的断点。同一本已有活动任务时返回 None。"""
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            active = self.active_job("publish", jm_id)
+            if active and active["id"] != job_id:
+                return None
+            job = self.job(job_id)
+            if job["jm_id"] != jm_id:
+                self.update_job(job_id, jm_id=jm_id)
+            if not job["progress_data"]:
+                old = self.failed_publish(jm_id)
+                if old:
+                    self.update_job(job_id, progress_data=old["progress_data"])
+                    self.update_job(old["id"], progress_data="")
+            return self.job(job_id)
 
     def next_job(self):
         return self._one(
@@ -568,6 +652,7 @@ class DB:
             "chapters": [{"photo_id": c["photo_id"], "sort": c["sort"], "title": c["title"],
                           "page_count": c["page_count"]} for c in self.chapters(jm_id)],
             "pick": {
+                "channel_id": pick["channel_id"],
                 "msg_ids": [int(x) for x in pick["msg_ids"].split(",")], "file_size": pick["file_size"],
                 "sha256": pick["sha256"].split(","), "user_id": pick["user_id"], "added_at": pick["added_at"],
             } if pick else None,
@@ -587,7 +672,7 @@ class DB:
         pick = meta.get("pick") or meta.get("pdf")
         if pick:
             self.add_pick(meta["jm_id"], pick["msg_ids"], pick["file_size"], ",".join(pick["sha256"]),
-                          pick["user_id"], added_at=pick["added_at"])
+                          pick["user_id"], added_at=pick["added_at"], channel_id=pick.get("channel_id", 0))
         for user_id, items in (meta.get("folders") or {}).items():
             uid = int(user_id)
             for f in items:

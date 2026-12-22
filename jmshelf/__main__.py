@@ -143,10 +143,12 @@ async def serve(cfg):
 def enqueue_publish(cfg, jm_ids: list[int]):
     with closing(DB(cfg.db_path)) as db:
         todo, skipped = [], []
-        for jm_id in dict.fromkeys(jm_ids):
-            (skipped if db.pick(jm_id) or db.active_job("publish", jm_id) else todo).append(jm_id)
-        for jm_id in todo:
-            db.add_job("publish", jm_id, cfg.owner_id, cfg.owner_id)
+        for jm_id in dict.fromkeys(db.resolve_jm_id(i) for i in jm_ids):
+            if db.pick(jm_id):
+                skipped.append(jm_id)
+                continue
+            _, created = db.add_job("publish", jm_id, cfg.owner_id, cfg.owner_id)
+            (todo if created else skipped).append(jm_id)
         print(f"新建 {len(todo)} 个上传精选任务 {todo}；跳过 {len(skipped)} 本（已上传或已在队列）{skipped}")
 
 

@@ -258,6 +258,7 @@
   async function renderAlbum(jm) {
     S.parent = S.tab === 'jobs' ? '#/jobs' : S.tab === 'search' ? '#/search' : '#/';
     let a = await api(`/api/album/${jm}`);
+    jm = a.jmId;  // 输入的可能是章节号，后续收藏、上传和刷新都用作品号
     const multi = a.chapters.length > 1;
     const actions = el('div', { class: 'actions' });
     const pickBox = el('div', { class: 'actions' });
@@ -483,6 +484,21 @@
       el('div', { class: 'm' }, it.author ? `JM${it.jmId} · ${it.author}` : `JM${it.jmId}`));
   }
 
+  // 多个 JM 号时先列出号码，再逐个补上作品号、标题和状态。
+  async function fillTitles(items, grid) {
+    for (const it of items.filter((i) => !i.title)) {
+      const id = it.jmId;
+      try {
+        const a = await api(`/api/album/${id}`);
+        Object.assign(it, { jmId: a.jmId, title: a.title, author: a.authors.join('、'), fav: a.fav, pick: a.pick });
+      } catch (e) {
+        it.title = '取不到详情';
+      }
+      const card = grid.querySelector(`[data-jm="${id}"]`);
+      if (card) card.replaceWith(searchCard(it));
+    }
+  }
+
   async function renderSearch() {
     S.tab = 'search';
     if (S.pendingSearch) {
@@ -565,21 +581,6 @@
       drawInfo();
     };
 
-    // 多个 JM 号时先列出号码，再逐个补上标题
-    const fillTitles = async () => {
-      for (const it of st.items.filter((i) => !i.title)) {
-        try {
-          const a = await api(`/api/album/${it.jmId}`);
-          it.title = a.title;
-          it.author = a.authors.join('、');
-        } catch (e) {
-          it.title = '取不到详情';
-        }
-        const card = grid.querySelector(`[data-jm="${it.jmId}"]`);
-        if (card) card.replaceWith(searchCard(it));
-      }
-    };
-
     const url = (page) => {
       if (st.browse) {
         const b = st.browse;
@@ -600,7 +601,7 @@
         const d = await api(url(1));
         Object.assign(st, { mode: d.mode, items: d.items, page: d.page, pages: d.pages, total: d.total, shown: STEP });
         drawAll();
-        if (d.mode === 'ids') fillTitles();
+        if (d.mode === 'ids') fillTitles(st.items, grid);
       } catch (e) {
         info.textContent = e.message;
         info.hidden = false;
@@ -775,20 +776,6 @@
       ? `/api/jm/search?q=${encodeURIComponent(st.q)}&by=${st.by}&${sortParams(st.sortQ)}&page=${page}`
       : `/api/jm/browse?category=${st.cat}&${sortParams(st.sortB)}&page=${page}`);
 
-    const fillTitles = async () => {
-      for (const it of st.items.filter((i) => !i.title)) {
-        try {
-          const a = await api(`/api/album/${it.jmId}`);
-          it.title = a.title;
-          it.author = a.authors.join('、');
-        } catch (e) {
-          it.title = '取不到详情';
-        }
-        const card = grid.querySelector(`[data-jm="${it.jmId}"]`);
-        if (card) card.replaceWith(searchCard(it));
-      }
-    };
-
     // 换条件时旧结果先变淡，新结果到了再替换
     const reload = async () => {
       if (loading) return;
@@ -803,7 +790,7 @@
           shown: CHUNK, loaded: true });
         drawAll();
         window.scrollTo(0, 0);
-        if (d.mode === 'ids') fillTitles();
+        if (d.mode === 'ids') fillTitles(st.items, grid);
       } catch (e) {
         info.textContent = e.message;
         info.hidden = false;

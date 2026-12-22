@@ -193,3 +193,90 @@ def test_dims_recorder_merges_into_db(tmp_path):
     rec(1, 2, 600, 900)
     rec.flush()
     assert db.chapter_dims(1)[1] == [600, 900] and rec.pending == {}
+
+
+def test_failed_fill_stops_at_first_window(tmp_path):
+    jm = FakeJM(fail={"u1"})
+    cache = make(tmp_path, jm, threads=1)
+
+    async def run():
+        with pytest.raises(IOError):
+            await cache.fill(3, chapter(300))
+        await asyncio.sleep(0.1)
+        assert not cache._futures
+        assert len(jm.calls) <= 8
+        assert all(int(url[1:]) <= 8 for url in jm.calls)
+
+    run_downloads(cache, run())
+
+
+def test_fill_checks_disk_before_advancing_and_skips_sent_pages(tmp_path):
+    jm = FakeJM()
+    cache = make(tmp_path, jm, threads=1)
+    checks = []
+
+    def check():
+        checks.append(len(jm.calls))
+        if len(checks) == 2:
+            raise OSError("空间不足")
+
+    async def run():
+        with pytest.raises(OSError, match="空间不足"):
+            await cache.fill(3, chapter(100), check=check, start_page=21)
+        await asyncio.sleep(0.1)
+        assert checks[0] == 0 and 1 <= len(jm.calls) <= 8
+        assert jm.calls[0] == "u21" and not cache._futures
+
+    run_downloads(cache, run())
+
+
+def test_cancel_fill_keeps_reader_waiting_for_same_page(tmp_path):
+    gate = threading.Event()
+    jm = FakeJM(gate)
+    cache = make(tmp_path, jm, threads=1)
+    ch = chapter(100)
+
+    async def run():
+        fill = asyncio.create_task(cache.fill(1, ch))
+        try:
+            while not jm.calls:
+                await asyncio.sleep(0.01)
+            assert len(cache._futures) == 8
+            reader = asyncio.create_task(cache.page(1, 3, ch))
+            await asyncio.sleep(0)
+            fill.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await fill
+            assert set(cache._futures) == {(1, 1), (1, 3)}
+        finally:
+            gate.set()
+        assert (await reader).exists()
+        assert jm.calls == ["u1", "u3"]
+
+    run_downloads(cache, run())
+
+
+def test_only_last_cancelled_fill_drops_shared_queue(tmp_path):
+    gate = threading.Event()
+    jm = FakeJM(gate)
+    cache = make(tmp_path, jm, threads=1)
+
+    async def run():
+        first, second = [asyncio.create_task(cache.fill(1, chapter(50))) for _ in range(2)]
+        try:
+            while not jm.calls:
+                await asyncio.sleep(0.01)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert len(cache._futures) == 8
+            second.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await second
+            assert set(cache._futures) == {(1, 1)}
+        finally:
+            gate.set()
+        await asyncio.gather(*cache._futures.values())
+        assert jm.calls == ["u1"]
+
+    run_downloads(cache, run())

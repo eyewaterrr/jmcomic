@@ -1,5 +1,6 @@
 """Bot 私聊：搜索、作品详情（带封面）、收藏、上传精选、JM 收藏夹同步、任务、状态、用户管理。
 只响应白名单用户。高级搜索和阅读都在 Mini App（书架）里，Bot 保留快捷功能。"""
+import hashlib
 import importlib.metadata
 import json
 import logging
@@ -8,11 +9,12 @@ import subprocess
 import time
 from urllib.parse import quote
 
-from telethon import Button, events, functions, types
+from telethon import Button, events, functions, types, utils
 from telethon.errors import MessageNotModifiedError, RPCError
 
 from . import ids, sync, ui
 from .fmt import clip, esc, size_text, text_table
+from .jobs import JobError
 
 log = logging.getLogger(__name__)
 
@@ -43,7 +45,11 @@ JM 号：查看详情、在线阅读、收藏。支持 1485198、JM1485198、#JM
 /users  查看用户
 /adduser 用户ID  添加用户
 /deluser 用户ID  删除用户
-/remove JM号  删除这本的精选（精选频道里的帖子一起删）"""
+/remove JM号  删除这本的精选，或核对残卷后清除失败任务的断点"""
+
+
+def _tag(*fields) -> str:
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()[:16]
 
 
 class Bot:
@@ -83,7 +89,7 @@ class Bot:
         return role == "owner" and uid == self.cfg.owner_id
 
     async def _album(self, jm_id: int, fresh: bool = False) -> dict:
-        return await self.jm.album(jm_id, fresh)
+        return await self.worker.album(jm_id, fresh)
 
     # ---- 消息 ----
     async def on_message(self, event):
@@ -169,17 +175,62 @@ class Bot:
         elif cmd == "remove":
             found = ids.extract(arg)
             jm_id = found[0][1] if found and found[0][0] == "album" else None
-            if not jm_id or not self.db.pick(jm_id):
-                await event.respond("用法：/remove JM号（只能删除已上传的精选）")
-                return
-            album = self.db.album(jm_id)
-            await event.respond(
-                f"确认删除 JM{jm_id} 的精选？\n{esc(clip(album['title'] if album else '', 120))}\n\n"
-                "精选频道里的 PDF 帖子会一起删除，无法恢复。收藏和阅读进度不受影响。",
-                parse_mode="html",
-                buttons=[[Button.inline("确认删除", f"rmy:{jm_id}"), Button.inline("取消", "x:0")]])
+            await self._confirm_remove(event, jm_id)
         else:
             await event.respond("不认识这个命令，发 /help 查看用法。")
+
+    def _pick_tag(self, pick):
+        return _tag(pick["channel_id"] or self.storage.fav_channel_id, pick["msg_ids"], pick["added_at"])
+
+    async def _confirm_remove(self, event, jm_id):
+        pick = self.db.pick(jm_id) if jm_id else None
+        if pick:
+            album = self.db.album(jm_id)
+            text = f"确认删除 JM{jm_id} 的精选？\n{clip(album['title'] if album else '', 120)}\n\n"
+            if pick["channel_id"] and pick["channel_id"] != self.storage.fav_channel_id:
+                text += "频道已更换，只移除本地记录。原频道帖子需手动删除。"
+            else:
+                text += "精选频道里的 PDF 帖子会一起删除，无法恢复。收藏和阅读进度不受影响。"
+            button = Button.inline("确认删除", f"rmy:{jm_id}:{self._pick_tag(pick)}")
+        else:
+            job = self.db.failed_publish(jm_id) if jm_id else None
+            if not job or self.db.active_job("publish", jm_id):
+                await event.respond("用法：/remove JM号（需有精选记录或未清理的失败断点，且未在上传）")
+                return
+            text = f"JM{jm_id} " + self.worker.partial_notice(job)
+            text += "\n\n清除断点不会删除频道帖子。请先核对并手动删除残卷，确认后下次将从头上传。"
+            tag = _tag(job["id"], job["progress_data"])
+            button = Button.inline("已核对并清理频道，清除断点", f"rmc:{jm_id}:{tag}")
+        # 残卷链接太长时分条发送，确认按钮放在最后，避免超出消息上限导致无法清理。
+        parts = [part for part, _ in utils.split_text(text, [])]
+        for part in parts[:-1]:
+            await event.respond(part, parse_mode=None, link_preview=False)
+        await event.respond(parts[-1], parse_mode=None, link_preview=False,
+                            buttons=[[button, Button.inline("取消", "x:0")]])
+
+    async def _remove_confirmed(self, event, kind, arg):
+        number, _, tag = arg.partition(":")
+        jm_id = int(number)
+        if kind == "rmc":
+            job = self.db.failed_publish(jm_id)
+            if not job or tag != _tag(job["id"], job["progress_data"]) or not self.db.clear_checkpoint(job):
+                await event.answer("上传断点已变化或已清除，请重新执行 /remove", alert=True)
+                return
+            text = f"已清除 JM{jm_id} 的上传断点，可以重新上传。"
+        else:
+            pick = self.db.pick(jm_id)
+            if not pick or not tag or tag != self._pick_tag(pick):
+                await event.answer("精选记录已变化或已删除，请重新执行 /remove", alert=True)
+                return
+            deleted, manual = await self.worker.remove_pick(jm_id)
+            text = f"已删除 JM{jm_id} 的精选记录，删掉帖子 {deleted} 条。"
+            if manual:
+                text += "\n以下帖子不在当前频道或 Bot 无法删除，请手动处理：\n" + "\n".join(manual)
+        (first, _), *rest = utils.split_text(text, [])
+        await event.edit(first, parse_mode=None, link_preview=False)
+        for part, _ in rest:
+            await event.respond(part, parse_mode=None, link_preview=False)
+        await event.answer()
 
     # ---- 搜索 ----
     async def _search(self, event, uid, query, view, edit):
@@ -291,6 +342,7 @@ class Bot:
         if album is None:
             await event.respond(text)
             return
+        jm_id = album["jm_id"]
         opts = dict(caption=text, parse_mode="html", buttons=buttons)
         photo = self._photos.get(jm_id)
         if photo is not None:
@@ -322,6 +374,7 @@ class Bot:
             try:
                 jm_id = await self._resolve(item)
                 album = await self._album(jm_id)
+                jm_id = album["jm_id"]
             except Exception:
                 lines.append(f"{len(lines) + 1}. {'JM' if item[0] == 'album' else '章节 '}{item[1]}  取不到详情")
                 continue
@@ -524,8 +577,9 @@ class Bot:
                 await event.answer("已收藏")
                 await self._refresh_album(event, int(arg), uid)
             elif kind == "uf":
-                self.db.unfavorite(uid, int(arg))
-                self.worker.save_meta(int(arg))
+                jm_id = self.worker.known_id(int(arg))
+                self.db.unfavorite(uid, jm_id)
+                self.worker.save_meta(jm_id)
                 await event.answer("已取消收藏。精选不受影响")
                 await self._refresh_album(event, int(arg), uid)
             elif kind == "bf":
@@ -536,14 +590,8 @@ class Bot:
                 text, buttons = self._jobs_view()
                 await event.edit(text, parse_mode="html", buttons=buttons)
                 await event.answer("已刷新")
-            elif kind == "rmy" and self._is_owner(uid, role):
-                deleted, manual = await self.worker.remove_pick(int(arg))
-                text = f"已删除 JM{arg} 的精选记录，删掉帖子 {deleted} 条。"
-                if manual:
-                    text += ("\nTelegram 不允许 Bot 删除 48 小时以前的频道消息，下面这些帖子请在精选频道里手动删除：\n"
-                             + "\n".join(manual))
-                await event.edit(text, link_preview=False)
-                await event.answer()
+            elif kind in ("rmy", "rmc") and self._is_owner(uid, role):
+                await self._remove_confirmed(event, kind, arg)
             elif kind == "x":
                 await event.edit("已取消。")
                 await event.answer()
@@ -551,6 +599,8 @@ class Bot:
                 await event.answer()
         except MessageNotModifiedError:
             await event.answer("已是最新")
+        except JobError as e:
+            await event.answer(clip(str(e), 180), alert=True)
         except Exception as e:
             log.exception("处理按钮失败")
             await event.answer(f"出错了：{clip(str(e) or type(e).__name__, 150)}", alert=True)

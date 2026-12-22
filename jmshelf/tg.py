@@ -38,14 +38,18 @@ class Storage:
             return await self.client.upload_file(str(path), progress_callback=progress)
         file_id = random.getrandbits(63)
         total = -(-size // UPLOAD_PART)
-        sem = asyncio.Semaphore(UPLOAD_CONCURRENCY)
+        parts = iter(range(total))
         done = 0
         fd = os.open(path, os.O_RDONLY)
         try:
-            async def put(i):
+            async def put():
                 nonlocal done
-                async with sem:
-                    data = os.pread(fd, UPLOAD_PART, i * UPLOAD_PART)
+                for i in parts:  # 同一事件循环里领取下一个分块，中间没有 await
+                    offset = i * UPLOAD_PART
+                    expected = min(UPLOAD_PART, size - offset)
+                    data = os.pread(fd, expected, offset)
+                    if len(data) != expected:
+                        raise OSError(f"分块 {i} 读取不完整，期望 {expected} 字节，实际 {len(data)} 字节")
                     for attempt in range(3):
                         try:
                             ok = await self.client(functions.upload.SaveBigFilePartRequest(file_id, i, total, data))
@@ -57,18 +61,22 @@ class Storage:
                             await asyncio.sleep(1 + attempt)
                     else:
                         raise RuntimeError(f"分块 {i} 上传失败")
-                done += len(data)
-                if progress:
-                    progress(done, size)
+                    done += len(data)
+                    if progress:
+                        progress(done, size)
 
-            await asyncio.gather(*(put(i) for i in range(total)))
+            # 任一分块失败时，等其他上传协程都退出再关闭 fd。
+            async with asyncio.TaskGroup() as group:
+                for _ in range(min(UPLOAD_CONCURRENCY, total)):
+                    group.create_task(put())
+            if done != size:
+                raise RuntimeError("上传中断，分块不完整")
         finally:
             os.close(fd)
         return types.InputFileBig(file_id, total, path.name)
 
-    async def send_document(self, channel, path: Path, caption: str, file_name: str,
-                            thumb: Path | None = None, buttons=None, progress=None, silent=False):
-        handle = await self.upload(path, progress)
+    async def send_uploaded(self, channel, handle, caption: str, file_name: str,
+                            thumb: Path | None = None, buttons=None, silent=False):
         return await self.client.send_file(
             channel, handle, caption=caption, parse_mode="html", force_document=True,
             attributes=[types.DocumentAttributeFilename(file_name)],

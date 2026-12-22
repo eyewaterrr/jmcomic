@@ -26,7 +26,7 @@ def _names(value, width: int) -> str:
 
 
 def pick_link(storage, pick) -> str:
-    return storage.post_link(storage.fav_channel_id, int(pick["msg_ids"].split(",")[0]))
+    return storage.post_link(pick["channel_id"] or storage.fav_channel_id, int(pick["msg_ids"].split(",")[0]))
 
 
 def album_view(cfg, db, storage, album: dict, user_id: int) -> tuple[str, list]:

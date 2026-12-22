@@ -197,7 +197,8 @@ class JM:
         if hit and not fresh and time.time() - hit[0] < ALBUM_TTL:
             return hit[1]
         album = await asyncio.to_thread(self._album, jm_id)
-        self._albums[jm_id] = (time.time(), album)
+        # 用章节号查作品时，JM 会重定向到所属作品。
+        self._albums[jm_id] = self._albums[album["jm_id"]] = (time.time(), album)
         return album
 
     def cached_album(self, jm_id: int) -> dict | None:

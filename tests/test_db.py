@@ -142,7 +142,7 @@ def test_jm_sync_only_mirrors_folders(db):
 def test_meta_export_and_restore_roundtrip(db, tmp_path):
     db.upsert_album(album(10, chapters=2))
     db.set_chapter_pages(10, 33)
-    db.add_pick(10, [7, 8], 4096, "s1,s2", OWNER)
+    db.add_pick(10, [7, 8], 4096, "s1,s2", OWNER, channel_id=-100555)
     db.set_album_folders(OWNER, 10, {db.default_folder(OWNER), db.create_folder(OWNER, "精选")})
     sync.apply(db, OWNER, {"total": 1, "folders": [{"id": "9", "name": "收藏", "items": [10]}], "uncategorized": []})
 
@@ -150,6 +150,7 @@ def test_meta_export_and_restore_roundtrip(db, tmp_path):
     assert meta.export_all(db, data_dir) == 1
     saved = json.loads((meta.meta_dir(data_dir) / "JM10.json").read_text())
     assert saved["version"] == 2 and saved["pick"]["msg_ids"] == [7, 8]
+    assert saved["pick"]["channel_id"] == -100555
     assert saved["chapters"][0] == {"photo_id": 10, "sort": 1, "title": "第1章", "page_count": 33}
 
     fresh = DB(tmp_path / "fresh.db")
@@ -168,6 +169,7 @@ def test_restore_accepts_v11_meta_files(db):
     db.restore_album_meta(old)
     assert db.chapter(11)["page_count"] == 1 and db.chapter_dims(11) == [[800, 1200]]
     assert db.pick(10)["msg_ids"] == "3" and db.is_favorited(OWNER, 10)
+    assert db.pick(10)["channel_id"] == 0
 
 
 def test_album_states_for_search_results(db):
@@ -217,3 +219,59 @@ def test_meta_only_prunes_on_request(db, tmp_path):
     assert meta.export_all(db, tmp_path, prune=True) == 1
     assert json.loads((folder / "JM10.json").read_text())["title"] == "新标题"
     assert not orphan.exists() and extra.exists()
+
+
+def test_upsert_chapter_keeps_siblings_dims_and_known_page_count(db):
+    db.upsert_album(album(100, chapters=2))
+    db.set_chapter_dims(101, [[10, 20]])
+    db.upsert_chapter(101, 100, 3, "改名", 4)
+    db.upsert_chapter(101, 100, 2, "新标题")
+    assert [c["photo_id"] for c in db.chapters(100)] == [100, 101]
+    assert db.chapter(101)["page_count"] == 4 and db.chapter(101)["title"] == "新标题"
+    assert db.chapter_dims(101) == [[10, 20]]
+
+
+def test_migrate_duplicate_jobs_and_old_picks(tmp_path):
+    path = tmp_path / "old.db"
+    d = DB(path)
+    d.add_pick(10, [44], 1, "sha", OWNER)
+    d.conn.executescript("""
+        DROP INDEX jobs_active_unique;
+        ALTER TABLE jobs DROP COLUMN progress_data;
+        ALTER TABLE picks DROP COLUMN channel_id;
+    """)
+    d.conn.executemany("INSERT INTO jobs(kind,jm_id,user_id,status,created_at,updated_at) "
+                       "VALUES('publish',?,1,?,1,1)", [(10, "queued"), (10, "running"), (10, "running"),
+                                                       (20, "queued"), (20, "queued"), (20, "done")])
+    d.close()
+    d = DB(path)
+    assert [d.job(i)["status"] for i in range(1, 7)] == ["failed", "running", "failed", "queued", "failed", "done"]
+    assert d.pick(10)["channel_id"] == 0 and d.job(2)["progress_data"] == ""
+    with pytest.raises(sqlite3.IntegrityError):
+        d.update_job(1, status="queued")
+    d.requeue_running()
+    assert d.add_job("publish", 10, 2, None) == (2, False)
+    d.update_job(2, status="done")
+    assert d.add_job("publish", 10, 2, None)[1]
+    d.close()
+
+
+def test_concurrent_connections_create_one_active_job(db):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    barrier = Barrier(4)
+
+    def enqueue(uid):
+        other = DB(db.path)
+        try:
+            barrier.wait(timeout=5)
+            return other.add_job("publish", 99, uid, uid)
+        finally:
+            other.close()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(enqueue, range(4)))
+    assert sum(created for _, created in results) == 1
+    assert {i for i, _ in results} == {db.active_job("publish", 99)["id"]}
+    assert len(db.recent_jobs()) == 1

@@ -15,8 +15,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ids
+from . import ids, ui
 from .jm import CATEGORIES, ORDERS, SEARCH_BY, TIMES
+from .jobs import JobError
 
 log = logging.getLogger(__name__)
 
@@ -155,7 +156,7 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
 
     def pick_link(jm_id: int) -> str | None:
         row = db.pick(jm_id)
-        return worker.storage.post_link(worker.storage.fav_channel_id, int(row["msg_ids"].split(",")[0])) if row else None
+        return ui.pick_link(worker.storage, row) if row else None
 
     # ---- 书架 ----
     @app.get("/api/library")
@@ -190,14 +191,17 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
         uid = auth(request)
         offline = False
         try:
-            a = await jm.album(jm_id, bool(fresh))
-            if db.album(jm_id):
-                db.upsert_album(a)  # 收藏或读过的作品顺便更新元数据
+            a = await worker.album(jm_id, bool(fresh))
         except Exception:
+            jm_id = worker.known_id(jm_id)
             a = album_from_db(jm_id)
             if a is None:
                 raise HTTPException(404, f"找不到 JM{jm_id}，或者暂时取不到详情")
             offline = True
+        else:
+            jm_id = a["jm_id"]
+            if db.album(jm_id):
+                db.upsert_album(a)  # 收藏或读过的作品顺便更新元数据
         known = {c["photo_id"]: c for c in db.chapters(jm_id)}
         member = {f["id"] for f in db.album_folders(uid, jm_id)}
         p = db.progress(uid, jm_id)
@@ -220,6 +224,7 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
     async def api_album_folders(jm_id: int, request: Request):
         """设置作品在本地收藏夹里的归属（只改收藏夹，不触发任何任务）。"""
         uid = auth(request)
+        jm_id = worker.known_id(jm_id)
         was = db.is_favorited(uid, jm_id)
         try:
             wanted = {int(x) for x in (await body(request)).get("folderIds", [])}
@@ -244,7 +249,7 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
     @app.post("/api/unfavorite")
     async def api_unfavorite(request: Request):
         uid = auth(request)
-        jm_id = jm_id_of(await body(request))
+        jm_id = worker.known_id(jm_id_of(await body(request)))
         db.unfavorite(uid, jm_id)
         worker.save_meta(jm_id)
         return {"ok": True}
@@ -253,7 +258,10 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
     async def api_publish(request: Request):
         """上传精选：生成 PDF 发到精选频道。返回 done（已经上传过）/ created / exists。"""
         uid = auth(request)
-        return {"result": await worker.publish(uid, jm_id_of(await body(request)))}
+        try:
+            return {"result": await worker.publish(uid, jm_id_of(await body(request)))}
+        except JobError as e:
+            raise HTTPException(409, str(e))
 
     # ---- 收藏夹管理 ----
     @app.get("/api/folders")
@@ -301,18 +309,28 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
         ch = await chapter_detail(photo_id)
         jm_id = ch["jm_id"]
         try:
-            album = await jm.album(jm_id)
-            worker.remember(jm_id, album)
-            chapters = album["chapters"]
-            title = album["title"]
+            album = await worker.album(jm_id)
         except Exception:
-            worker.remember(jm_id)
-            chapters = [{"photo_id": c["photo_id"], "sort": c["sort"], "title": c["title"]} for c in db.chapters(jm_id)]
+            album = None
             row = db.album(jm_id)
             title = row["title"] if row else ""
-        if not any(c["photo_id"] == photo_id for c in chapters):
-            chapters = [{"photo_id": photo_id, "sort": ch["sort"], "title": ch["title"]}]
-        db.set_chapter_pages(photo_id, len(ch["pages"]))
+            current = ch
+        else:
+            jm_id = album["jm_id"]
+            title = album["title"]
+            # 阅读时目录可能还没更新，保留本地已知的其他章节。
+            catalog = {c["photo_id"]: c for c in db.chapters(jm_id)}
+            catalog[photo_id] = ch
+            catalog.update((c["photo_id"], c) for c in album["chapters"])
+            current = catalog[photo_id]
+            album = dict(album, chapters=list(catalog.values()))
+        db.upsert_chapter(photo_id, jm_id, current["sort"], current["title"], len(ch["pages"]))
+        if album is None:
+            worker.remember(jm_id)
+            worker.save_meta(jm_id)
+        else:
+            worker.remember(jm_id, album)
+        chapters = db.chapters(jm_id)
         cache.touch(photo_id)
         dims = db.chapter_dims(photo_id)
         if dims_recorder and photo_id in dims_recorder.pending:
@@ -421,6 +439,7 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
             for kind, number in found:
                 try:
                     jm_id = await jm.photo_album(number) if kind == "photo" else number
+                    jm_id = worker.known_id(jm_id)
                 except Exception:
                     continue
                 if jm_id not in jm_ids:

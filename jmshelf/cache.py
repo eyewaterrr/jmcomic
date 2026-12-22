@@ -2,7 +2,7 @@
 
 - 读者请求某页：缓存里有就直接给；没有就马上下载，排在所有预读前面，最多等 30 秒。
 - 预读：每次请求后保证“当前页往后 N 页”在下载队列里。读者跳走后，窗口外还没开始的预读直接放弃。
-- 上传精选时整章补齐（fill），排在读者请求之后、预读之前，不受窗口限制。
+- 上传精选时滚动补图（fill），排在读者请求之后、预读之前。
 - 清理：超过 days 天没打开的章节删除；总大小超过上限时，按最近打开时间从旧到新删，降到上限的 90%。
   正在上传精选（加了锁）、正在下载、10 分钟内刚看过的章节不删。
 - 每页尺寸在下载时从图片头里读出，交给 on_dims 回调（DimsRecorder 定时写进数据库，阅读页排版用）。
@@ -57,6 +57,7 @@ class PageCache:
         self._futures: dict[tuple[int, int], asyncio.Future] = {}
         self._info: dict[tuple[int, int], dict] = {}
         self._started: set[tuple[int, int]] = set()
+        self._fill_only: dict[tuple[int, int], int] = {}  # 仅补图请求持有的页 → 等待数
         self._wanted: dict[int, tuple[int, float]] = {}   # 章节 → (读者最近请求的页, 时间)
         self._locks: dict[int, int] = {}
 
@@ -105,20 +106,40 @@ class PageCache:
             if (photo_id, m) not in self._futures and not self.path(photo_id, m, info["ext"]).exists():
                 self._request(photo_id, m, info, PRIO_AHEAD + (m - n))
 
-    async def fill(self, photo_id: int, chapter: dict, progress=None) -> list[Path]:
-        """整章补齐（上传精选用），返回每页的文件。progress(已有页数, 总页数)。"""
+    async def fill(self, photo_id: int, chapter: dict, progress=None, check=None, start_page: int = 1) -> list[Path]:
+        """从 start_page 起补图并返回这些页的路径。每次推进窗口前检查磁盘。"""
         pages = chapter["pages"]
-        paths = [self.path(photo_id, i, p["ext"]) for i, p in enumerate(pages, 1)]
-        missing = [i for i, p in enumerate(paths, 1) if not p.exists()]
+        paths = [self.path(photo_id, i, p["ext"]) for i, p in enumerate(pages[start_page - 1:], start_page)]
+        missing = [i for i, p in enumerate(paths, start_page) if not p.exists()]
         done = len(pages) - len(missing)
         if progress:
             progress(done, len(pages))
-        futs = [self._request(photo_id, i, pages[i - 1], PRIO_FILL) for i in missing]
-        for fut in asyncio.as_completed(futs):
-            await fut
-            done += 1
-            if progress:
-                progress(done, len(pages))
+        window = max(self.threads * 3, 8)
+        pending = {}
+        pos = 0
+        try:
+            while pos < len(missing) or pending:
+                if pos < len(missing) and check:
+                    check()
+                while pos < len(missing) and len(pending) < window:
+                    i = missing[pos]
+                    pending[self._request(photo_id, i, pages[i - 1], PRIO_FILL)] = (photo_id, i)
+                    pos += 1
+                ready, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for fut in ready:
+                    pending.pop(fut)
+                    fut.result()
+                    done += 1
+                    if progress:
+                        progress(done, len(pages))
+        finally:
+            for fut, key in pending.items():
+                if key not in self._fill_only or key in self._started or self._futures.get(key) is not fut:
+                    continue
+                self._fill_only[key] -= 1
+                if not self._fill_only[key]:
+                    self._forget(key)
+                    fut.cancel()
         return paths
 
     def _request(self, photo_id: int, n: int, info: dict, priority: int) -> asyncio.Future:
@@ -133,9 +154,16 @@ class PageCache:
             fut.add_done_callback(lambda f: f.cancelled() or f.exception())  # 没人等的失败不报警告
             self._futures[key] = fut
             self._info[key] = info
+            if priority == PRIO_FILL:
+                self._fill_only[key] = 1
+        elif priority == PRIO_FILL and key in self._fill_only:
+            self._fill_only[key] += 1
+            return fut
+        else:
+            self._fill_only.pop(key, None)  # 读者也在等这页
         if key not in self._started:
             # 同一页可能排进队列多次（例如先是预读、后来读者直接要），按最高优先级的那次执行，其余跳过
-            self._queue.put_nowait((priority, next(self._seq), key))
+            self._queue.put_nowait((priority, next(self._seq), key, fut))
         return fut
 
     def _in_window(self, photo_id: int, n: int) -> bool:
@@ -144,9 +172,8 @@ class PageCache:
 
     async def _worker(self):
         while True:
-            priority, _, key = await self._queue.get()
-            fut = self._futures.get(key)
-            if fut is None or fut.done() or key in self._started:
+            priority, _, key, fut = await self._queue.get()
+            if self._futures.get(key) is not fut or fut.done() or key in self._started:
                 continue
             photo_id, n = key
             if priority >= PRIO_AHEAD and not self._in_window(photo_id, n):
@@ -166,6 +193,7 @@ class PageCache:
 
     def _forget(self, key):
         self._started.discard(key)
+        self._fill_only.pop(key, None)
         self._futures.pop(key, None)
         self._info.pop(key, None)
 
@@ -176,8 +204,12 @@ class PageCache:
         data, size = await asyncio.get_running_loop().run_in_executor(self._pool, _fetch, self.jm, info["url"])
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
         self.downloaded_bytes += len(data)
         if self.on_dims and size:
             self.on_dims(photo_id, n, *size)
