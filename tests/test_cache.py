@@ -4,6 +4,7 @@ import os
 import threading
 import time
 
+import pytest
 from PIL import Image
 
 from jmshelf.cache import OPENED, DimsRecorder, PageCache
@@ -43,6 +44,20 @@ def make(tmp_path, jm, threads=2, ahead=5, max_bytes=10**9, days=7, on_dims=None
     return PageCache(tmp_path / "pages", jm, max_bytes, days, ahead, threads, on_dims=on_dims)
 
 
+def run_downloads(cache, coro):
+    async def run():
+        task = asyncio.create_task(coro)
+        try:
+            # 有些沙箱禁止线程写入 asyncio 的唤醒套接字，定时唤醒事件循环处理下载回调。
+            while not task.done():
+                await asyncio.wait([task], timeout=0.01)
+            return task.result()
+        finally:
+            cache.close()
+
+    return asyncio.run(run())
+
+
 def test_page_downloads_once_and_reports_size(tmp_path):
     jm = FakeJM()
     seen = []
@@ -53,7 +68,7 @@ def test_page_downloads_once_and_reports_size(tmp_path):
         again = await cache.page(7, 1, chapter(3))
         return first, again
 
-    first, again = asyncio.run(run())
+    first, again = run_downloads(cache, run())
     assert first == again and first.read_bytes() == png()
     assert jm.calls == ["u1"] and seen == [(7, 1, 8, 12)]
     assert cache.cached_pages(7) == 1 and cache.downloaded_bytes == len(png())
@@ -77,7 +92,7 @@ def test_reader_request_jumps_the_queue_and_stale_read_ahead_is_dropped(tmp_path
         cache.read_ahead(1, 20, ch)
         await asyncio.sleep(0.3)
 
-    asyncio.run(run())
+    run_downloads(cache, run())
     assert jm.calls[:2] == ["u1", "u20"]
     assert not {"u2", "u3", "u11"} & set(jm.calls)      # 跳走后，窗口外的预读放弃
     assert {"u21", "u25", "u30"} <= set(jm.calls)        # 新位置往后预读
@@ -93,7 +108,7 @@ def test_fill_downloads_everything_and_reports_progress(tmp_path):
         await cache.page(3, 1, ch)
         return await cache.fill(3, ch, lambda done, total: progress.append((done, total)))
 
-    paths = asyncio.run(run())
+    paths = run_downloads(cache, run())
     assert len(paths) == 12 and all(p.exists() for p in paths)
     assert progress[0] == (1, 12) and progress[-1] == (12, 12)
     assert sorted(jm.calls, key=lambda u: int(u[1:])) == [f"u{i}" for i in range(1, 13)]
@@ -113,7 +128,24 @@ def test_failed_download_raises_and_can_retry(tmp_path):
         jm.fail.clear()
         return await cache.page(5, 2, chapter(3))
 
-    assert asyncio.run(run()).exists()
+    assert run_downloads(cache, run()).exists()
+
+
+def test_close_cancels_downloads_and_shuts_down_pool(tmp_path):
+    cache = make(tmp_path, FakeJM(), threads=1)
+
+    async def run():
+        cache.read_ahead(5, 1, chapter(3))
+        pending = list(cache._futures.values())
+        cache.close()
+        await asyncio.gather(*cache._workers, return_exceptions=True)
+        assert len(pending) == 2 and all(f.cancelled() for f in pending)
+        assert not cache._futures and not cache._info
+        assert all(task.cancelled() for task in cache._workers)
+        with pytest.raises(RuntimeError):
+            cache._pool.submit(lambda: None)
+
+    asyncio.run(run())
 
 
 def fake_chapter_dir(root, photo_id, size, age_days):

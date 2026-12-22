@@ -9,7 +9,7 @@ import time
 from urllib.parse import quote
 
 from telethon import Button, events, functions, types
-from telethon.errors import MessageNotModifiedError
+from telethon.errors import MessageNotModifiedError, RPCError
 
 from . import ids, sync, ui
 from .fmt import clip, esc, size_text, text_table
@@ -17,6 +17,7 @@ from .fmt import clip, esc, size_text, text_table
 log = logging.getLogger(__name__)
 
 PER_VIEW = 10
+MAX_PHOTOS = 200
 
 HELP = """<b>JMComic 书库</b>
 
@@ -57,7 +58,7 @@ class Bot:
         self._multi: dict[int, list[int]] = {}
         self._jm_data: dict[int, dict] = {}
         self._authors: dict[int, dict] = {}
-        self._photos: dict[int, object] = {}
+        self._photos: dict[int, types.Photo] = {}
 
     def register(self):
         self.client.add_event_handler(self.on_message, events.NewMessage(incoming=True, func=lambda e: e.is_private))
@@ -77,6 +78,9 @@ class Bot:
     def _role(self, user_id: int) -> str | None:
         row = self.db.user(user_id)
         return row["role"] if row else None
+
+    def _is_owner(self, uid: int, role: str) -> bool:
+        return role == "owner" and uid == self.cfg.owner_id
 
     async def _album(self, jm_id: int, fresh: bool = False) -> dict:
         return await self.jm.album(jm_id, fresh)
@@ -145,7 +149,7 @@ class Bot:
         elif cmd == "jobs":
             text, buttons = self._jobs_view()
             await event.respond(text, parse_mode="html", buttons=buttons)
-        elif cmd in owner_only and role != "owner":
+        elif cmd in owner_only and not self._is_owner(uid, role):
             await event.respond("这个命令只有所有者能用。")
         elif cmd == "status":
             await event.respond(self._status_view(), parse_mode="html")
@@ -287,15 +291,24 @@ class Bot:
         if album is None:
             await event.respond(text)
             return
+        opts = dict(caption=text, parse_mode="html", buttons=buttons)
         photo = self._photos.get(jm_id)
-        if photo is None and await self.worker.ensure_cover(jm_id):
-            photo = self.cfg.cover_dir / f"{jm_id}.jpg"
+        if photo is not None:
+            try:
+                msg = await self.client.send_file(event.chat_id, photo, **opts)
+            except RPCError:  # Telegram 文件引用可能过期，改用本地封面重传一次
+                self._photos.pop(jm_id, None)
+                photo = None
         if photo is None:
-            await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
-            return
-        msg = await self.client.send_file(event.chat_id, photo, caption=text, parse_mode="html", buttons=buttons)
+            if not await self.worker.ensure_cover(jm_id):
+                await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
+                return
+            msg = await self.client.send_file(event.chat_id, self.cfg.cover_dir / f"{jm_id}.jpg", **opts)
         if getattr(msg, "photo", None):
+            self._photos.pop(jm_id, None)
             self._photos[jm_id] = msg.photo
+            if len(self._photos) > MAX_PHOTOS:
+                self._photos.pop(next(iter(self._photos)))
 
     async def _refresh_album(self, event, jm_id: int, uid: int, fresh: bool = False):
         _, text, buttons = await self._album_view(jm_id, uid, fresh)
@@ -517,13 +530,13 @@ class Bot:
                 await self._refresh_album(event, int(arg), uid)
             elif kind == "bf":
                 await self._multi_action(event, uid)
-            elif kind == "js" and role == "owner":
+            elif kind == "js" and self._is_owner(uid, role):
                 await self._jmsync_callback(event, uid, arg)
             elif kind == "jobs":
                 text, buttons = self._jobs_view()
                 await event.edit(text, parse_mode="html", buttons=buttons)
                 await event.answer("已刷新")
-            elif kind == "rmy" and role == "owner":
+            elif kind == "rmy" and self._is_owner(uid, role):
                 deleted, manual = await self.worker.remove_pick(int(arg))
                 text = f"已删除 JM{arg} 的精选记录，删掉帖子 {deleted} 条。"
                 if manual:

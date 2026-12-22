@@ -60,6 +60,14 @@ class PageCache:
         self._wanted: dict[int, tuple[int, float]] = {}   # 章节 → (读者最近请求的页, 时间)
         self._locks: dict[int, int] = {}
 
+    def close(self):
+        for worker in self._workers:
+            worker.cancel()
+        for key, fut in list(self._futures.items()):
+            fut.cancel()
+            self._forget(key)
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
     # ---- 路径 ----
     def _dir(self, photo_id: int) -> Path:
         return self.root / str(photo_id)

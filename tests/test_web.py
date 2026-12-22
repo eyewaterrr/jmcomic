@@ -1,11 +1,15 @@
+import asyncio
 import hashlib
 import hmac
 import json
 import time
 import urllib.parse
+from types import SimpleNamespace
+
+import httpx
 
 from jmshelf.fmt import text_table
-from jmshelf.web import check_init_data, make_token, page_list, read_token
+from jmshelf.web import check_init_data, create_app, make_token, page_list, read_token
 
 TOKEN = "123456:TEST-token"
 
@@ -27,6 +31,20 @@ def signed_init_data(user_id=42, auth_date=None, extra=None):
 def test_init_data_valid():
     info = check_init_data(signed_init_data(), TOKEN)
     assert info["user"]["id"] == 42 and info["start_param"] == "c123"
+
+
+def test_auth_does_not_report_stale_owner(tmp_path):
+    cfg = SimpleNamespace(bot_token=TOKEN, owner_id=42, cache_dir=tmp_path)
+    db = SimpleNamespace(user=lambda uid: {"role": "owner", "read_mode": "scroll"})
+    app = create_app(cfg, db, SimpleNamespace(jm=None), None)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            for uid in (42, 43):
+                response = await client.post("/api/auth", json={"initData": signed_init_data(uid)})
+                assert response.json()["user"]["owner"] == (uid == cfg.owner_id)
+
+    asyncio.run(run())
 
 
 def test_init_data_with_signature_field():

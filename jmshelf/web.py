@@ -87,8 +87,8 @@ def page_list(chapter: dict, dims: list) -> list[list[int]]:
 
 
 # ---- 应用 ----
-def create_app(cfg, db, worker, cache, dims_recorder=None) -> FastAPI:
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     key = hmac.new(b"jmshelf-session", cfg.bot_token.encode(), hashlib.sha256).digest()
     index_html = (WEBAPP_DIR / "index.html").read_text()
     version = str(int(max(p.stat().st_mtime for p in (WEBAPP_DIR / "static").iterdir())))
@@ -140,7 +140,7 @@ def create_app(cfg, db, worker, cache, dims_recorder=None) -> FastAPI:
             raise HTTPException(403, "这个账号不在白名单里")
         return {
             "token": make_token(key, uid),
-            "user": {"id": uid, "readMode": row["read_mode"], "owner": row["role"] == "owner"},
+            "user": {"id": uid, "readMode": row["read_mode"], "owner": row["role"] == "owner" and uid == cfg.owner_id},
             "startParam": info["start_param"],
         }
 

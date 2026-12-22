@@ -9,9 +9,12 @@
 - albums / chapters 只存收藏、读过或上传过精选的作品的元数据，书架和阅读进度靠它们显示，不用每次问 JM。
 """
 import json
+import logging
 import sqlite3
 import time
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS albums (
@@ -124,6 +127,9 @@ class DB:
         self.conn.executescript(SCHEMA)
         self._migrate()
 
+    def close(self):
+        self.conn.close()
+
     def _one(self, sql, *args):
         return self.conn.execute(sql, args).fetchone()
 
@@ -196,17 +202,21 @@ class DB:
 
     # ---- users ----
     def ensure_owner(self, owner_id: int):
-        self.conn.execute(
-            "INSERT INTO users(user_id, role, added_at) VALUES(?, 'owner', ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET role='owner'",
-            (owner_id, _now()),
-        )
-        # 第一版的“收藏”只有 PDF 记录，迁移进所有者的默认收藏夹
-        if not self.get_meta("folders_v1"):
-            folder = self.default_folder(owner_id)
-            for row in self._all("SELECT jm_id FROM picks"):
-                self.add_to_folder(folder, row["jm_id"])
-            self.set_meta("folders_v1", "1")
+        with self.conn:
+            self.conn.execute("BEGIN")
+            changed = self.conn.execute("UPDATE users SET role='user' WHERE role='owner' AND user_id!=?",
+                                        (owner_id,)).rowcount
+            self.conn.execute(
+                "INSERT INTO users(user_id, role, added_at) VALUES(?, 'owner', ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET role='owner'", (owner_id, _now()))
+            # 第一版的“收藏”只有 PDF 记录，迁移进所有者的默认收藏夹
+            if not self.get_meta("folders_v1"):
+                folder = self.default_folder(owner_id)
+                for row in self._all("SELECT jm_id FROM picks"):
+                    self.add_to_folder(folder, row["jm_id"])
+                self.set_meta("folders_v1", "1")
+        if changed:
+            log.warning("已将 %s 位旧所有者降为普通用户，可用 /deluser 移除。当前所有者：%s", changed, owner_id)
 
     def user(self, user_id: int):
         return self._one("SELECT * FROM users WHERE user_id=?", user_id)

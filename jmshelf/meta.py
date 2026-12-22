@@ -4,8 +4,9 @@
 一本 1–3KB。v1.1 的旧格式（带频道消息 ID 和每页偏移）也能恢复。
 
 收藏夹变化、上传精选、补元数据时自动更新；也可以用命令整体导出或恢复：
-    python -m jmshelf export-meta        从数据库重新生成全部 JSON
-    python -m jmshelf restore-meta 目录   用 JSON 恢复数据库（已有记录会被覆盖）
+    python -m jmshelf export-meta          只新增或更新库中作品的 JSON，保留其他文件
+    python -m jmshelf export-meta --prune  导出后删除库中没有的 JM<号>.json
+    python -m jmshelf restore-meta 目录     用 JSON 恢复数据库（已有记录会被覆盖）
 """
 import json
 import os
@@ -22,22 +23,20 @@ def write_album(db, data_dir: Path, jm_id: int):
     path = folder / f"JM{jm_id}.json"
     meta = db.album_meta(jm_id)
     if meta is None:
-        path.unlink(missing_ok=True)
         return
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(meta, ensure_ascii=False, separators=(",", ":")))
     os.replace(tmp, path)
 
 
-def export_all(db, data_dir: Path) -> int:
-    ids = [r["jm_id"] for r in db.conn.execute("SELECT jm_id FROM albums")]
-    folder = meta_dir(data_dir)
-    if folder.exists():  # 删掉数据库里已经没有的作品
-        for path in folder.glob("JM*.json"):
-            if path.stem[2:].isdigit() and int(path.stem[2:]) not in ids:
-                path.unlink()
+def export_all(db, data_dir: Path, prune: bool = False) -> int:
+    ids = {r["jm_id"] for r in db.conn.execute("SELECT jm_id FROM albums")}
     for jm_id in ids:
         write_album(db, data_dir, jm_id)
+    if prune:
+        for path in meta_dir(data_dir).glob("JM*.json"):
+            if path.stem[2:].isdecimal() and int(path.stem[2:]) not in ids and path.is_file():
+                path.unlink(missing_ok=True)
     return len(ids)
 
 

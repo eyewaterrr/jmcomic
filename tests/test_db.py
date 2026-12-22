@@ -184,3 +184,36 @@ def test_remove_pick_returns_message_ids(db):
     db.add_pick(10, [7, 8], 1, "x", OWNER)
     assert db.remove_pick(10) == [7, 8]
     assert db.pick(10) is None and db.remove_pick(10) == []
+
+
+def test_owner_change_demotes_all_old_owners(db, caplog):
+    db.add_user(2, "新所有者")
+    db.add_user(3)
+    db.conn.execute("UPDATE users SET role='owner' WHERE user_id=3")
+    db.ensure_owner(2)
+    assert {u["user_id"]: u["role"] for u in db.users()} == {1: "user", 2: "owner", 3: "user"}
+    assert db.user(2)["name"] == "新所有者" and "旧所有者" in caplog.text
+    assert db.remove_user(1) and db.remove_user(3) and not db.remove_user(2)
+
+
+def test_owner_change_rolls_back_on_error(db):
+    db.conn.execute("CREATE TRIGGER fail_owner BEFORE INSERT ON users BEGIN SELECT RAISE(ABORT, '失败'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        db.ensure_owner(2)
+    assert db.user(OWNER)["role"] == "owner" and db.user(2) is None
+
+
+def test_meta_only_prunes_on_request(db, tmp_path):
+    folder = meta.meta_dir(tmp_path)
+    folder.mkdir()
+    orphan = folder / "JM20.json"
+    orphan.write_bytes(b"backup")
+    extra = folder / "JM-notes.json"
+    extra.touch()
+    assert meta.export_all(db, tmp_path) == 0 and orphan.read_bytes() == b"backup"
+    db.upsert_album(album(10))
+    assert meta.export_all(db, tmp_path) == 1 and orphan.exists()
+    db.upsert_album(dict(album(10), title="新标题"))
+    assert meta.export_all(db, tmp_path, prune=True) == 1
+    assert json.loads((folder / "JM10.json").read_text())["title"] == "新标题"
+    assert not orphan.exists() and extra.exists()

@@ -55,7 +55,13 @@ class Worker:
         self._push_lock = asyncio.Lock()
         self._meta_queue: asyncio.Queue | None = None
         self._meta_pending: set[int] = set()
+        self._background: set[asyncio.Task] = set()
         self.live: dict[int, dict] = {}  # 任务 ID → {"percent", "text"}，作品页的进度条用
+
+    def _spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
     # ---- 上传精选 ----
     async def submit(self, kind: str, jm_id: int, user_id: int) -> tuple[str, int]:
@@ -98,7 +104,7 @@ class Worker:
         if (user_id != self.cfg.owner_id or not jm_ids or not self.cfg.jm_username
                 or self.db.get_meta("jm_reverse") != "1"):
             return
-        asyncio.get_running_loop().create_task(self._push_jm(list(jm_ids)))
+        self._spawn(self._push_jm(list(jm_ids)))
 
     async def _push_jm(self, jm_ids: list[int]):
         async with self._push_lock:
@@ -170,7 +176,8 @@ class Worker:
         self.db.requeue_running()
         for d in (self.cfg.work_dir, self.cfg.cover_dir, self.cfg.cache_dir):
             d.mkdir(parents=True, exist_ok=True)
-        side = [asyncio.create_task(self._sync_loop()), asyncio.create_task(self._meta_loop())]
+        self._spawn(self._sync_loop())
+        self._spawn(self._meta_loop())
         try:
             while True:
                 job = self.db.next_job()
@@ -183,16 +190,18 @@ class Worker:
                     continue
                 await self._process(job)
         finally:
-            for t in side:
-                t.cancel()
+            tasks = list(self._background)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _process(self, job):
         attempt = job["attempts"] + 1
         self.db.update_job(job["id"], status="running", attempts=attempt, error="")
         workdir = self.cfg.work_dir / f"job{job['id']}"
-        shutil.rmtree(workdir, ignore_errors=True)
-        workdir.mkdir(parents=True)
         try:
+            shutil.rmtree(workdir, ignore_errors=True)
+            workdir.mkdir(parents=True)
             free = shutil.disk_usage(self.cfg.data_dir).free
             if free < MIN_FREE_BYTES:
                 raise JobError(f"服务器磁盘只剩 {size_text(free)}，暂停接新任务")
@@ -251,8 +260,7 @@ class Worker:
             if span:
                 self._set_live(job, span[0] + (span[1] - span[0]) * frac, f"{label}上传 {frac * 100:.0f}%")
             if time.monotonic() - self._last_status.get(job["id"], 0) >= STATUS_INTERVAL:
-                asyncio.get_running_loop().create_task(
-                    self._status(job, f"{label}上传 {frac * 100:.0f}%（{size_text(total)}）"))
+                self._spawn(self._status(job, f"{label}上传 {frac * 100:.0f}%（{size_text(total)}）"))
         return callback
 
     def _set_live(self, job, fraction: float, text: str):
@@ -366,7 +374,7 @@ class Worker:
                     text = f"{label}准备图片 {done}/{count} 页"
                     self._set_live(job, 0.6 * (base + done) / total, text)
                     if time.monotonic() - self._last_status.get(job["id"], 0) >= STATUS_INTERVAL:
-                        asyncio.get_running_loop().create_task(self._status(job, text))
+                        self._spawn(self._status(job, text))
 
                 try:
                     paths = await self.cache.fill(ch["photo_id"], d, progress)
