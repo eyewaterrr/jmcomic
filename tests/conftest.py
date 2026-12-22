@@ -48,4 +48,15 @@ def worker(tmp_path):
         yield w
     finally:
         cache.close()
+        jm.close()
         db.close()
+
+
+@pytest.fixture
+def damaged_png():
+    """保留 PNG 文件头和结尾，破坏像素压缩流。"""
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 150)).save(buf, "PNG")
+    data = bytearray(buf.getvalue())
+    data[data.index(b"IDAT") + 4] = 0
+    return bytes(data)

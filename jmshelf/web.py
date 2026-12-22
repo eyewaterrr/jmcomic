@@ -1,6 +1,6 @@
 """Mini App 后端：身份校验、书架 / 作品 / 章节接口、按页原图（JM → 服务器缓存 → 手机）、阅读进度、搜索。
 
-v3：图片直接从 JM 取，服务器只缓存原图、不解码；阅读页按章节接口给的 num 用 Canvas 还原。
+v3：服务器缓存 JM 原图，阅读页按章节接口给的 num 用 Canvas 还原。
 """
 import asyncio
 import hashlib
@@ -10,9 +10,10 @@ import logging
 import time
 import urllib.parse
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import ids, ui
@@ -25,6 +26,7 @@ WEBAPP_DIR = Path(__file__).parent / "webapp"
 TOKEN_TTL = 12 * 3600
 INIT_DATA_TTL = 24 * 3600
 JM_COVER_LIMIT = 5000
+JM_COVER_BATCH = 100
 MIME = {".webp": "image/webp", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif"}
 IMAGE_CACHE = "private, max-age=86400, immutable"
 
@@ -97,7 +99,7 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
 
     def auth(request: Request) -> int:
         header = request.headers.get("authorization", "")
-        token = header.removeprefix("Bearer ").strip() if header else request.query_params.get("t", "")
+        token = header[7:].strip() if header.startswith("Bearer ") else ""
         uid = read_token(key, token)
         if uid is None or db.user(uid) is None:
             raise HTTPException(401, "未登录或登录已过期")
@@ -202,6 +204,11 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
             jm_id = a["jm_id"]
             if db.album(jm_id):
                 db.upsert_album(a)  # 收藏或读过的作品顺便更新元数据
+
+        def count_cached():
+            return {c["photo_id"]: cache.cached_pages(c["photo_id"]) for c in a["chapters"]}
+
+        cached = await asyncio.to_thread(count_cached)
         known = {c["photo_id"]: c for c in db.chapters(jm_id)}
         member = {f["id"] for f in db.album_folders(uid, jm_id)}
         p = db.progress(uid, jm_id)
@@ -211,7 +218,7 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
             "chapters": [{
                 "photoId": c["photo_id"], "sort": c["sort"], "title": c["title"],
                 "pages": known[c["photo_id"]]["page_count"] if c["photo_id"] in known else 0,
-                "cached": cache.cached_pages(c["photo_id"]),
+                "cached": cached[c["photo_id"]],
             } for c in a["chapters"]],
             "fav": bool(member),
             "folders": [dict(f, member=f["id"] in member) for f in folder_list(uid)],
@@ -296,6 +303,24 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
         return {"folders": folder_list(uid)}
 
     # ---- 阅读 ----
+    def position(request: Request, uid: int, default: int) -> dict:
+        headers = request.headers
+        reader_id = headers.get("x-reader-id", "")
+        try:
+            seq = int(headers.get("x-read-seq", "0"))
+            page = int(headers.get("x-read-page", default))
+            if len(reader_id) > 64 or not 0 <= seq < 2**53 or not 1 <= page <= 10**7:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(400, "阅读位置不对")
+        return {"uid": uid, "reader_id": reader_id, "seq": seq, "page": page}
+
+    class PageResponse(FileResponse):
+        async def __call__(self, scope, receive, send):
+            # 慢连接可能传很久，直至 FileResponse 读完文件才解锁。
+            with cache.lock([int(self.path.parent.name)]):
+                await super().__call__(scope, receive, send)
+
     async def chapter_detail(photo_id: int) -> dict:
         try:
             return await jm.chapter(photo_id)
@@ -306,6 +331,7 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
     @app.get("/api/chapter/{photo_id}")
     async def api_chapter(photo_id: int, request: Request):
         uid = auth(request)
+        cache.observe(photo_id, **position(request, uid, 1))
         ch = await chapter_detail(photo_id)
         jm_id = ch["jm_id"]
         try:
@@ -354,12 +380,14 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
     @app.get("/img/{photo_id}/{n}")
     async def img(photo_id: int, n: int, request: Request):
         """一页 JM 原图（还没还原）。缓存里没有时先下载，超过 30 秒返回 503，阅读页稍后重试。"""
-        auth(request)
+        uid = auth(request)
+        pos = position(request, uid, n)
         ch = await chapter_detail(photo_id)
         if not 1 <= n <= len(ch["pages"]):
             raise HTTPException(404, "没有这一页")
         try:
-            path = await cache.page(photo_id, n, ch)
+            refresh = request.headers.get("x-cache-refresh") == "1"
+            path = await cache.page(photo_id, n, ch, **pos, refresh=refresh)
         except asyncio.TimeoutError:
             raise HTTPException(503, "这一页还没下好")
         except Exception as e:
@@ -367,8 +395,9 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
             jm.forget_chapter(photo_id)
             worker.request_update_check()
             raise HTTPException(502, "JM 暂时取不到这一页")
-        cache.read_ahead(photo_id, n, ch)
-        return FileResponse(path, media_type=MIME.get(path.suffix, "application/octet-stream"),
+        # 修复坏页时可能重新取过章节详情，后续预读用新地址。
+        cache.read_ahead(photo_id, n, jm.cached_chapter(photo_id) or ch, **pos)
+        return PageResponse(path, media_type=MIME[path.suffix],
                             headers={"Cache-Control": IMAGE_CACHE})
 
     @app.post("/api/progress")
@@ -382,7 +411,8 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
         chapter = db.chapter(photo_id)
         if chapter is None or page < 1 or (chapter["page_count"] and page > chapter["page_count"]):
             raise HTTPException(400, "页码不对")
-        db.save_progress(uid, chapter["jm_id"], photo_id, page)
+        if cache.observe(photo_id, **position(request, uid, page)):
+            db.save_progress(uid, chapter["jm_id"], photo_id, page)
         return {"ok": True}
 
     @app.post("/api/settings")
@@ -396,7 +426,10 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
 
     # ---- 搜索页、任务页（和 Bot 对话的功能相同） ----
     cover_sem = asyncio.Semaphore(6)
+    cover_locks = WeakValueDictionary()
     jm_cover_dir = cfg.cache_dir / "jmcovers"
+    cover_writes = 0
+    trimming = asyncio.Lock()
 
     def title_of(jm_id: int) -> str:
         row = db.album(jm_id)
@@ -493,21 +526,27 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
 
     def trim_jm_covers():
         files = sorted(jm_cover_dir.glob("*.jpg"), key=lambda p: p.stat().st_mtime)
-        for p in files[:max(0, len(files) - JM_COVER_LIMIT + 1000)]:
-            p.unlink(missing_ok=True)
+        if len(files) > JM_COVER_LIMIT:
+            for p in files[:len(files) - int(JM_COVER_LIMIT * 0.8)]:
+                p.unlink(missing_ok=True)
 
     @app.get("/jmcover/{jm_id}")
     async def jm_cover(jm_id: int, request: Request):
         """封面：收藏或读过的用本地封面，其余由服务器代取 JM 竖版封面并缓存（手机直连 JM 很慢）。"""
+        nonlocal cover_writes
         auth(request)
         headers = {"Cache-Control": "private, max-age=86400"}
         local = cfg.cover_dir / f"{jm_id}.jpg"
         if local.exists():
             return FileResponse(local, media_type="image/jpeg", headers=headers)
         path = jm_cover_dir / f"{jm_id}.jpg"
-        if not path.exists():
-            async with cover_sem:
-                if not path.exists():
+        # 同一本并发请求只下载一次。最后一个等待者退出后释放锁。
+        lock = cover_locks.setdefault(jm_id, asyncio.Lock())
+        async with lock:
+            try:
+                data = await asyncio.to_thread(path.read_bytes)
+            except FileNotFoundError:
+                async with cover_sem:
                     try:
                         data = await asyncio.to_thread(jm.fetch_cover, jm_id)
                     except Exception:
@@ -516,9 +555,15 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
                     tmp = path.with_suffix(".tmp")
                     tmp.write_bytes(data)
                     tmp.replace(path)
-                    if len(list(jm_cover_dir.glob("*.jpg"))) > JM_COVER_LIMIT:
-                        trim_jm_covers()
-        return FileResponse(path, media_type="image/jpeg", headers=headers)
+                    cover_writes += 1
+        if cover_writes >= JM_COVER_BATCH and not trimming.locked():
+            async with trimming:
+                cover_writes = 0
+                try:
+                    await asyncio.to_thread(trim_jm_covers)
+                except OSError:
+                    log.warning("清理封面缓存失败", exc_info=True)
+        return Response(data, media_type="image/jpeg", headers=headers)
 
     app.mount("/static", StaticFiles(directory=WEBAPP_DIR / "static"), name="static")
     return app

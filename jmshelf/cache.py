@@ -7,7 +7,7 @@
   正在上传精选（加了锁）、正在下载、10 分钟内刚看过的章节不删。
 - 每页尺寸在下载时从图片头里读出，交给 on_dims 回调（DimsRecorder 定时写进数据库，阅读页排版用）。
 
-服务器只做网络传输和存文件，不解码图片：单核 CPU 不再是阅读的瓶颈。
+正常阅读不解码像素，只有客户端报告坏图时才完整校验该页。
 """
 import asyncio
 import io
@@ -20,24 +20,32 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
-from PIL import Image
+from . import images
 
 log = logging.getLogger(__name__)
 
 OPENED = ".opened"
 WAIT_SECONDS = 30
 ACTIVE_SECONDS = 600
+READER_TTL = 120
+READER_LIMIT = 8
 PRIO_READER, PRIO_FILL, PRIO_AHEAD = 0, 1, 2
 
 
-def _fetch(jm, url: str) -> tuple[bytes, tuple[int, int] | None]:
+def _fetch(jm, url: str, decode=False) -> tuple[bytes, tuple[int, int]]:
     data = jm.image_bytes(url)
+    with images.open_page(io.BytesIO(data), decode=decode) as im:
+        return data, im.size
+
+
+def _valid(path: Path, decode: bool) -> bool:
     try:
-        with Image.open(io.BytesIO(data)) as im:  # 只读图片头，不解码
-            size = im.size
-    except Exception:
-        size = None
-    return data, size
+        with path.open("rb") as fp, images.open_page(fp, decode=decode):
+            return True
+    except images.IMAGE_ERRORS as e:
+        if isinstance(e, OSError) and e.errno is not None:
+            raise
+        return False
 
 
 class PageCache:
@@ -58,8 +66,10 @@ class PageCache:
         self._info: dict[tuple[int, int], dict] = {}
         self._started: set[tuple[int, int]] = set()
         self._fill_only: dict[tuple[int, int], int] = {}  # 仅补图请求持有的页 → 等待数
-        self._wanted: dict[int, tuple[int, float]] = {}   # 章节 → (读者最近请求的页, 时间)
+        self._last_access: dict[int, float] = {}
+        self._readers: dict[tuple[int, str], tuple[int, int, int, float]] = {}
         self._locks: dict[int, int] = {}
+        self._cleaning = asyncio.Lock()
 
     def close(self):
         for worker in self._workers:
@@ -74,32 +84,81 @@ class PageCache:
         return self.root / str(photo_id)
 
     def path(self, photo_id: int, n: int, ext: str) -> Path:
+        if ext not in images.IMAGE_EXT:
+            raise ValueError("不支持的图片后缀")
         return self._dir(photo_id) / f"{n:04d}{ext}"
 
     def touch(self, photo_id: int):
         """记录这一章最近一次被打开的时间（清理按它判断）。"""
+        self._last_access[photo_id] = time.time()
         d = self._dir(photo_id)
         d.mkdir(parents=True, exist_ok=True)
         (d / OPENED).touch()
 
     def cached_pages(self, photo_id: int) -> int:
         d = self._dir(photo_id)
-        if not d.is_dir():
+        try:
+            return sum(1 for f in d.iterdir() if f.name[:4].isdigit() and not f.name.endswith(".tmp"))
+        except (FileNotFoundError, NotADirectoryError):
             return 0
-        return sum(1 for f in d.iterdir() if f.name[:4].isdigit() and not f.name.endswith(".tmp"))
 
-    # ---- 下载 ----
-    async def page(self, photo_id: int, n: int, chapter: dict) -> Path:
+    # ---- 阅读位置和下载 ----
+    def observe(self, photo_id: int, page: int, *, uid=0, reader_id="", seq=0) -> bool:
+        """页面实例各自维护视口。迟到的请求可以取图，但不能把预读窗口拉回去。"""
+        now = self._last_access[photo_id] = time.time()
+        key = (uid, reader_id)
+        for k, (_, _, _, seen) in list(self._readers.items()):
+            if now - seen >= READER_TTL:
+                del self._readers[k]
+        old = self._readers.get(key)
+        if old and seq < old[2]:
+            return False
+        self._readers.pop(key, None)
+        mine = [k for k in self._readers if k[0] == uid]
+        if len(mine) >= READER_LIMIT:
+            del self._readers[mine[0]]
+        self._readers[key] = (photo_id, page, seq, now)
+        return True
+
+    async def discard_bad(self, path: Path, *, decode=True) -> bool:
+        """只清理检查过的那份坏文件，避免误删并发请求刚修好的页。"""
+        try:
+            before = path.stat()
+            if await asyncio.to_thread(_valid, path, decode):
+                return False
+            current = path.stat()
+            if not os.path.samestat(before, current) or before.st_mtime_ns != current.st_mtime_ns:
+                return False
+            path.unlink()
+        except FileNotFoundError:
+            return True
+        self.jm.forget_chapter(int(path.parent.name))
+        return True
+
+    async def page(self, photo_id: int, n: int, chapter: dict, *, uid=0, reader_id="", seq=0,
+                   page=None, refresh=False) -> Path:
         """读者请求的页。chapter 是 jm.chapter() 的结果。超过 30 秒抛 TimeoutError。"""
-        self._wanted[photo_id] = (n, time.time())
+        self.observe(photo_id, page or n, uid=uid, reader_id=reader_id, seq=seq)
         info = chapter["pages"][n - 1]
         path = self.path(photo_id, n, info["ext"])
         if path.exists():
-            return path
+            if not await self.discard_bad(path, decode=refresh):
+                return path
+            chapter = await self.jm.chapter(photo_id)
+            info = chapter["pages"][n - 1]
+            refresh = True
+        if refresh:
+            info = dict(info, decode=True)
         fut = self._request(photo_id, n, info, PRIO_READER)
         return await asyncio.wait_for(asyncio.shield(fut), WAIT_SECONDS)
 
-    def read_ahead(self, photo_id: int, n: int, chapter: dict):
+    def read_ahead(self, photo_id: int, n: int, chapter: dict, *, uid=0, reader_id="", seq=0, page=None):
+        n = page or n
+        current = self._readers.get((uid, reader_id))
+        if current and current[:3] != (photo_id, n, seq):
+            return
+        if not current:
+            self.observe(photo_id, n, uid=uid, reader_id=reader_id, seq=seq)
         total = len(chapter["pages"])
         for m in range(n + 1, min(total, n + self.ahead) + 1):
             info = chapter["pages"][m - 1]
@@ -167,8 +226,9 @@ class PageCache:
         return fut
 
     def _in_window(self, photo_id: int, n: int) -> bool:
-        wanted = self._wanted.get(photo_id)
-        return wanted is not None and wanted[0] <= n <= wanted[0] + self.ahead + 5
+        now = time.time()
+        return any(pid == photo_id and now - seen < READER_TTL and page <= n <= page + self.ahead
+                   for pid, page, _, seen in self._readers.values())
 
     async def _worker(self):
         while True:
@@ -201,7 +261,8 @@ class PageCache:
         path = self.path(photo_id, n, info["ext"])
         if path.exists():
             return path
-        data, size = await asyncio.get_running_loop().run_in_executor(self._pool, _fetch, self.jm, info["url"])
+        data, size = await asyncio.get_running_loop().run_in_executor(
+            self._pool, _fetch, self.jm, info["url"], info.get("decode", False))
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
         try:
@@ -211,7 +272,7 @@ class PageCache:
             tmp.unlink(missing_ok=True)
             raise
         self.downloaded_bytes += len(data)
-        if self.on_dims and size:
+        if self.on_dims:
             self.on_dims(photo_id, n, *size)
         return path
 
@@ -233,10 +294,10 @@ class PageCache:
     def _busy(self, photo_id: int, now: float) -> bool:
         if self._locks.get(photo_id):
             return True
-        wanted = self._wanted.get(photo_id)
-        if wanted and now - wanted[1] < ACTIVE_SECONDS:
+        last = self._last_access.get(photo_id)
+        if last is not None and now - last < ACTIVE_SECONDS:
             return True
-        return any(k[0] == photo_id for k in list(self._futures))
+        return any(k[0] == photo_id for k in self._futures)
 
     def scan(self) -> list[tuple[float, int, Path, int]]:
         """[(最近打开时间, 章节ID, 目录, 字节数), ...]"""
@@ -244,7 +305,7 @@ class PageCache:
         if not self.root.is_dir():
             return out
         for d in self.root.iterdir():
-            if not d.is_dir() or not d.name.isdigit():
+            if not d.name.isdigit() or d.is_symlink() or not d.is_dir():
                 continue
             marker = d / OPENED
             try:
@@ -258,39 +319,79 @@ class PageCache:
     def usage(self) -> tuple[int, int]:
         """(总字节数, 章节数)"""
         chapters = self.scan()
-        return sum(c[3] for c in chapters), len(chapters)
+        return sum(c[3] for c in chapters) + self._trash_bytes(), len(chapters)
 
-    def cleanup(self, now: float | None = None) -> dict:
-        now = now or time.time()
-        chapters = sorted(self.scan())
-        total = sum(c[3] for c in chapters)
-        expired = evicted = 0
-        kept = []
-        for opened, pid, d, size in chapters:
-            if now - opened > self.days * 86400 and not self._busy(pid, now):
-                shutil.rmtree(d, ignore_errors=True)
-                total -= size
-                expired += 1
-            else:
-                kept.append((opened, pid, d, size))
-        if total > self.max_bytes:
-            target = int(self.max_bytes * 0.9)
-            for opened, pid, d, size in kept:
-                if total <= target:
-                    break
-                if self._busy(pid, now):
+    def _trash_bytes(self):
+        total = 0
+        for path in (self.root / ".trash").rglob("*"):
+            try:
+                if path.is_file():
+                    total += path.stat().st_size
+            except FileNotFoundError:  # /status 统计时可能正在回收
+                pass
+        return total
+
+    @staticmethod
+    def _reap(path: Path) -> bool:
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.warning("回收缓存目录失败：%s", path, exc_info=True)
+        return not path.exists()
+
+    async def cleanup(self, now: float | None = None) -> dict:
+        """线程扫描和回收。检查占用和移走目录之间不让出事件循环。"""
+        trash = self.root / ".trash"
+
+        def scan():
+            left = 0
+            if trash.exists() and not self._reap(trash):
+                left = self._trash_bytes()
+            return sorted(self.scan()), left
+
+        async with self._cleaning:
+            chapters, left = await asyncio.to_thread(scan)
+            now = time.time() if now is None else now
+            self._last_access = {k: t for k, t in self._last_access.items() if now - t < ACTIVE_SECONDS}
+            total = left + sum(c[3] for c in chapters)
+            expired = evicted = 0
+            target = None
+            for opened, pid, d, size in chapters:
+                old = now - opened > self.days * 86400
+                if not old:
+                    if target is None:
+                        target = int(self.max_bytes * 0.9) if total > self.max_bytes else total
+                    if total <= target:
+                        break
+                if now - opened < ACTIVE_SECONDS or self._busy(pid, now):
                     continue
-                shutil.rmtree(d, ignore_errors=True)
-                total -= size
-                evicted += 1
-        if expired or evicted:
-            log.info("缓存清理：过期 %s 章，超出上限删 %s 章，现在 %.0fMB", expired, evicted, total / 1048576)
-        return {"expired": expired, "evicted": evicted, "total": total}
+                dest = trash / f"{pid}-{time.monotonic_ns()}"
+                try:
+                    trash.mkdir(exist_ok=True)
+                    os.replace(d, dest)
+                except OSError:
+                    log.warning("移走缓存目录失败：%s", d, exc_info=True)
+                    continue
+                if await asyncio.to_thread(self._reap, dest):
+                    total -= size
+                    if old:
+                        expired += 1
+                    else:
+                        evicted += 1
+            try:
+                trash.rmdir()
+            except OSError:
+                pass  # 没有待删目录，或下次继续回收
+            if expired or evicted:
+                log.info("缓存清理：过期 %s 章，超出上限删 %s 章，现在 %.0fMB", expired, evicted, total / 1048576)
+            return {"expired": expired, "evicted": evicted, "total": total}
 
     async def cleanup_loop(self, interval: int = 3600):
         while True:
             try:
-                await asyncio.to_thread(self.cleanup)
+                await self.cleanup()
             except Exception:
                 log.exception("缓存清理失败")
             await asyncio.sleep(interval)

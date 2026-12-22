@@ -11,9 +11,8 @@ import sys
 from pathlib import Path
 
 import img2pdf
-from PIL import Image
 
-from .images import descramble
+from . import images
 
 
 def build_volume(spec: dict) -> dict:
@@ -37,8 +36,15 @@ def build_volume(spec: dict) -> dict:
             check()
             path, num = pages[n - 1]
             jpg = jpg_dir / f"{n:06d}.jpg"
-            with Image.open(path) as im:
-                descramble(im.convert("RGB"), num).save(jpg, "JPEG", quality=spec["quality"], optimize=True)
+            try:
+                with open(path, "rb") as fp, images.open_page(fp, decode=True) as im:
+                    page = im.convert("RGB")
+            except images.IMAGE_ERRORS as e:
+                if isinstance(e, OSError) and e.errno is not None:
+                    raise
+                return {"bad_page": n}  # 主进程核对缓存后只重取这一页
+            images.descramble(page, num).save(jpg, "JPEG", quality=spec["quality"], optimize=True)
+            del page
             files.append(str(jpg))
             size += jpg.stat().st_size
             if size >= spec["volume_bytes"]:

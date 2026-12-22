@@ -1,5 +1,9 @@
 import asyncio
 import json
+import shutil
+import subprocess
+import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -142,3 +146,25 @@ def test_long_partial_notice_keeps_links_and_rejects_stale_clear_button(worker):
         assert worker.db.failed_publish(100)
 
     asyncio.run(run())
+
+
+def test_status_collects_files_and_traffic_off_loop_but_queries_sqlite_on_loop(worker, monkeypatch):
+    main = threading.get_ident()
+    threads = {}
+    bot = Bot(worker.client, worker.cfg, worker.db, worker.jm, worker, worker.storage)
+
+    def capture(name, result):
+        def call(*args, **kwargs):
+            threads[name] = threading.get_ident()
+            return result
+        return call
+
+    monkeypatch.setattr(worker.cache, "usage", capture("cache", (123, 1)))
+    monkeypatch.setattr(shutil, "disk_usage", capture("disk", SimpleNamespace(free=1000)))
+    monkeypatch.setattr(Path, "glob", capture("meta", []))
+    output = SimpleNamespace(stdout="IPIngressBytes=15\nIPEgressBytes=20")
+    monkeypatch.setattr(subprocess, "run", capture("systemctl", output))
+    event = AsyncMock(sender_id=42, raw_text="/status")
+    asyncio.run(bot.on_message(event))
+    assert set(threads) == {"cache", "disk", "meta", "systemctl"} and main not in threads.values()
+    assert "traffic in" in event.respond.await_args.args[0]

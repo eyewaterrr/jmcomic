@@ -1,5 +1,6 @@
 """Bot 私聊：搜索、作品详情（带封面）、收藏、上传精选、JM 收藏夹同步、任务、状态、用户管理。
 只响应白名单用户。高级搜索和阅读都在 Mini App（书架）里，Bot 保留快捷功能。"""
+import asyncio
 import hashlib
 import importlib.metadata
 import json
@@ -158,7 +159,7 @@ class Bot:
         elif cmd in owner_only and not self._is_owner(uid, role):
             await event.respond("这个命令只有所有者能用。")
         elif cmd == "status":
-            await event.respond(self._status_view(), parse_mode="html")
+            await event.respond(await self._status_view(), parse_mode="html")
         elif cmd == "jmsync":
             await self._jmsync_start(event, uid)
         elif cmd == "users":
@@ -471,7 +472,7 @@ class Bot:
         names = [f"{u['user_id']}：{esc(u['name'] or '（未知）')}" for u in self.db.users()]
         return "<b>用户</b>\n" + text_table(["USER_ID", "ROLE", "ADDED"], rows, right={0}) + "\n" + "\n".join(names)
 
-    def _status_view(self):
+    def _system_status(self, shelf, picks, queued):
         def version(pkg):
             try:
                 return importlib.metadata.version(pkg)
@@ -488,10 +489,10 @@ class Bot:
             ["cache", f"{size_text(used)} / {size_text(cache.max_bytes)}"],
             ["cached chapters", chapters],
             ["from JM (since start)", size_text(cache.downloaded_bytes)],
-            ["shelf", len(self.db.shelf(self.cfg.owner_id))],
-            ["picks", self.db.conn.execute("SELECT COUNT(*) FROM picks").fetchone()[0]],
-            ["meta files", len(list(meta_dir.glob("JM*.json"))) if meta_dir.exists() else 0],
-            ["queue", self.db.queued_count()],
+            ["shelf", shelf],
+            ["picks", picks],
+            ["meta files", sum(1 for _ in meta_dir.glob("JM*.json"))],
+            ["queue", queued],
         ]
         traffic = self._traffic()
         if traffic:
@@ -509,6 +510,13 @@ class Bot:
                 pass
         else:
             lines.append("自动更新：每天 04:30 检查；还没有运行过。")
+        return lines
+
+    async def _status_view(self):
+        # SQLite 连接只在主线程使用。目录扫描和 systemctl 放到后台。
+        shelf = len(self.db.shelf(self.cfg.owner_id))
+        picks = self.db.conn.execute("SELECT COUNT(*) FROM picks").fetchone()[0]
+        lines = await asyncio.to_thread(self._system_status, shelf, picks, self.db.queued_count())
         if self.cfg.jm_username:
             auto = "已开启" if self.db.get_meta("jmsync_auto") == "1" else "已关闭"
             lines.append(f"JM 收藏夹同步：已配置账号，每天自动同步{auto}。")

@@ -166,7 +166,7 @@ def test_cleanup_expires_old_and_evicts_least_recent(tmp_path):
     fake_chapter_dir(root, 4, 400, age_days=2)
     fake_chapter_dir(root, 5, 300, age_days=1)
     with cache.lock([2]):
-        result = cache.cleanup()
+        result = asyncio.run(cache.cleanup())
     assert result["expired"] == 1 and result["evicted"] == 1
     assert sorted(int(d.name) for d in root.iterdir()) == [2, 4, 5]
     assert cache.usage() == (800, 3)
@@ -175,8 +175,9 @@ def test_cleanup_expires_old_and_evicts_least_recent(tmp_path):
 def test_cleanup_keeps_chapter_being_read(tmp_path):
     cache = make(tmp_path, FakeJM(), max_bytes=10, days=7)
     fake_chapter_dir(tmp_path / "pages", 9, 100, age_days=30)
-    cache._wanted[9] = (5, time.time())
-    assert cache.cleanup()["expired"] == 0
+    cache.observe(9, 5)
+    result = asyncio.run(cache.cleanup())
+    assert result["expired"] == result["evicted"] == 0
 
 
 def test_dims_recorder_merges_into_db(tmp_path):
@@ -278,5 +279,247 @@ def test_only_last_cancelled_fill_drops_shared_queue(tmp_path):
             gate.set()
         await asyncio.gather(*cache._futures.values())
         assert jm.calls == ["u1"]
+
+    run_downloads(cache, run())
+
+
+@pytest.mark.parametrize("data", [b"<html>error</html>", b'{"error":true}', b"\x89PNG", png()[:-4]])
+def test_invalid_image_is_never_cached(tmp_path, data):
+    jm = FakeJM()
+    jm.image_bytes = lambda url: data
+    cache = make(tmp_path, jm)
+
+    async def run():
+        with pytest.raises((OSError, ValueError)):
+            await cache.page(1, 1, chapter(1))
+        assert not cache.cached_pages(1) and cache.downloaded_bytes == 0
+
+    run_downloads(cache, run())
+
+
+@pytest.mark.parametrize("fmt", ["JPEG", "PNG", "GIF"])
+def test_padded_image_keeps_end_marker_and_rejects_truncation(tmp_path, fmt):
+    buf = io.BytesIO()
+    Image.new("RGB", (20, 15)).save(buf, fmt)
+    data = buf.getvalue()
+    padding = b"\x00\x00\r\n\t "
+    jm = FakeJM()
+    jm.image_bytes = {"u1": data + padding, "u2": data[:-1] + padding, "u3": data + b"x"}.__getitem__
+    cache = make(tmp_path, jm)
+
+    async def run():
+        ch = chapter(3)
+        path = await cache.page(1, 1, ch)
+        assert path.read_bytes() == data + padding
+        assert await cache.page(1, 1, ch, refresh=True) == path
+        for n in (2, 3):
+            with pytest.raises(ValueError, match="结尾不完整"):
+                await cache.page(1, n, ch)
+        assert cache.cached_pages(1) == 1
+
+    run_downloads(cache, run())
+
+
+@pytest.mark.parametrize("fmt", ["JPEG", "PNG", "WEBP", "GIF", "BMP"])
+def test_image_format_size_and_pixel_limit(tmp_path, fmt, monkeypatch):
+    from jmshelf import images
+
+    buf = io.BytesIO()
+    Image.new("RGB", (20, 15)).save(buf, fmt)
+    jm = FakeJM()
+    jm.image_bytes = lambda url: buf.getvalue()
+    cache = make(tmp_path, jm)
+
+    async def run():
+        if fmt == "BMP":
+            with pytest.raises(OSError):
+                await cache.page(1, 1, chapter(1))
+            return
+        monkeypatch.setattr(images, "MAX_PIXELS", 299)
+        with pytest.raises(ValueError, match="尺寸"):
+            await cache.page(1, 1, chapter(1))
+        monkeypatch.setattr(images, "MAX_PIXELS", 300)
+        path = await cache.page(1, 1, chapter(1))
+        assert path.read_bytes() == buf.getvalue()
+        assert await cache.page(1, 1, chapter(1), refresh=True) == path
+
+    run_downloads(cache, run())
+
+
+def test_normal_read_does_not_decode_pixels(tmp_path, monkeypatch):
+    from PIL import PngImagePlugin
+
+    jm = FakeJM()
+    data = png()
+    jm.image_bytes = lambda url: data
+    cache = make(tmp_path, jm)
+    monkeypatch.setattr(PngImagePlugin.PngImageFile, "load", lambda *a: pytest.fail("普通阅读不应解码"))
+
+    async def run():
+        for _ in range(2):
+            assert (await cache.page(1, 1, chapter(1))).exists()
+
+    run_downloads(cache, run())
+
+
+def test_cleanup_rechecks_new_locks_reads_and_downloads_after_scan(tmp_path, monkeypatch):
+    gate = threading.Event()
+    cache = make(tmp_path, FakeJM(gate), days=1)
+    for pid in range(1, 6):
+        fake_chapter_dir(cache.root, pid, 100, 10)
+    scanned, resume = threading.Event(), threading.Event()
+    main = threading.get_ident()
+    scan, busy = cache.scan, cache._busy
+
+    def paused_scan():
+        assert threading.get_ident() != main
+        rows = scan()
+        scanned.set()
+        assert resume.wait(5)
+        return rows
+
+    def on_loop(pid, now):
+        assert threading.get_ident() == main
+        return busy(pid, now)
+
+    monkeypatch.setattr(cache, "scan", paused_scan)
+    monkeypatch.setattr(cache, "_busy", on_loop)
+
+    async def run():
+        cleaning = asyncio.create_task(cache.cleanup())
+        try:
+            assert await asyncio.to_thread(scanned.wait, 2)
+            cache.touch(1)
+            cache.observe(2, 1)
+            download = asyncio.create_task(cache.fill(3, chapter(1)))
+            await asyncio.sleep(0)
+            with cache.lock([4]):
+                resume.set()
+                result = await cleaning
+            assert result == {"expired": 1, "evicted": 0, "total": 400}
+            assert {p.name for p in cache.root.iterdir()} == {"1", "2", "3", "4"}
+        finally:
+            resume.set()
+            gate.set()
+        await download
+
+    run_downloads(cache, run())
+
+
+def test_cleanup_moves_directory_before_background_reap(tmp_path, monkeypatch):
+    import shutil
+
+    cache = make(tmp_path, FakeJM(), days=1)
+    fake_chapter_dir(cache.root, 1, 100, 10)
+    started, resume = threading.Event(), threading.Event()
+    main = threading.get_ident()
+    remove = shutil.rmtree
+
+    def paused(path):
+        assert threading.get_ident() != main and path.parent.name == ".trash"
+        started.set()
+        assert resume.wait(5)
+        remove(path)
+
+    monkeypatch.setattr(shutil, "rmtree", paused)
+
+    async def run():
+        cleaning = asyncio.create_task(cache.cleanup())
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            assert not (cache.root / "1").exists()
+            fresh = await cache.page(1, 1, chapter(1))
+        finally:
+            resume.set()
+        assert (await cleaning)["expired"] == 1
+        assert fresh.exists()
+
+    run_downloads(cache, run())
+
+
+def test_failed_reap_does_not_deduct_bytes_and_next_cleanup_retries(tmp_path, monkeypatch):
+    import shutil
+
+    cache = make(tmp_path, FakeJM(), days=1)
+    fake_chapter_dir(cache.root, 3, 123, 10)
+
+    def fail(path):
+        raise OSError("暂时无法删除")
+
+    with monkeypatch.context() as m:
+        m.setattr(shutil, "rmtree", fail)
+        assert asyncio.run(cache.cleanup()) == {"expired": 0, "evicted": 0, "total": 123}
+        assert cache.usage() == (123, 0)
+        assert asyncio.run(cache.cleanup())["total"] == 123
+    assert asyncio.run(cache.cleanup())["total"] == 0
+    assert not (cache.root / ".trash").exists()
+
+
+def test_reader_sequence_stale_disk_hit_and_intentional_jump(tmp_path, monkeypatch):
+    cache = make(tmp_path, FakeJM(), ahead=20)
+    ch = chapter(200)
+    cache.touch(1)
+    for n in (3, 150):
+        cache.path(1, n, ".png").write_bytes(png())
+    queued = []
+    monkeypatch.setattr(cache, "_request", lambda pid, n, *args: queued.append(n))
+
+    async def read(n, seq):
+        pos = dict(uid=42, reader_id="phone", page=n, seq=seq)
+        await cache.page(1, n, ch, **pos)
+        cache.read_ahead(1, n, ch, **pos)
+
+    async def run():
+        await read(150, 10)
+        await read(3, 2)
+        assert queued == list(range(151, 171))
+        assert cache._in_window(1, 151) and not cache._in_window(1, 4)
+        queued.clear()
+        await read(3, 11)
+        assert queued == list(range(4, 24))
+        assert cache._in_window(1, 4) and not cache._in_window(1, 151)
+
+    run_downloads(cache, run())
+
+
+def test_reader_union_ttl_and_instance_limit(tmp_path, monkeypatch):
+    from jmshelf import cache as mod
+
+    cache = make(tmp_path, FakeJM())
+    cache.observe(1, 1, uid=42, reader_id="phone", seq=2)
+    cache.observe(1, 90, uid=42, reader_id="tablet", seq=1)
+    cache.observe(2, 4, uid=7, reader_id="phone", seq=1)
+    assert cache._in_window(1, 3) and cache._in_window(1, 92) and cache._in_window(2, 5)
+    cache.observe(3, 1, uid=42, reader_id="phone", seq=3)
+    assert not cache._in_window(1, 3) and cache._in_window(1, 92)
+    for i in range(mod.READER_LIMIT + 1):
+        cache.observe(4, i + 1, uid=42, reader_id=str(i))
+    assert len(cache._readers) == mod.READER_LIMIT + 1 and cache._in_window(2, 5)
+    future = time.time() + mod.READER_TTL + 1
+    monkeypatch.setattr(mod.time, "time", lambda: future)
+    assert not cache._in_window(2, 5) and cache._busy(2, future)
+    cache.observe(5, 1)
+    assert len(cache._readers) == 1
+
+
+def test_switch_chapter_drops_queued_prefetch(tmp_path):
+    gate = threading.Event()
+    jm = FakeJM(gate)
+    cache = make(tmp_path, jm, threads=1)
+    ch = chapter(20)
+
+    async def run():
+        pos = dict(uid=42, reader_id="a", seq=4)
+        first = asyncio.create_task(cache.page(1, 1, ch, **pos))
+        try:
+            await asyncio.sleep(0)
+            cache.read_ahead(1, 1, ch, **pos)
+            cache.observe(2, 1, uid=42, reader_id="a", seq=5)
+            old = list(cache._futures.values())
+        finally:
+            gate.set()
+        await first
+        await asyncio.gather(*old, return_exceptions=True)
+        assert jm.calls == ["u1"] and not cache._futures
 
     run_downloads(cache, run())

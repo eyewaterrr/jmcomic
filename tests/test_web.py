@@ -2,14 +2,17 @@ import asyncio
 import hashlib
 import hmac
 import json
+import threading
 import time
 import urllib.parse
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 
+from jmshelf import web
 from jmshelf.__main__ import enqueue_publish
 from jmshelf.bot import Bot
 from jmshelf.fmt import text_table
@@ -204,3 +207,196 @@ def test_web_blocks_unconfirmed_sending(worker):
             assert not worker.db.next_job()
 
     asyncio.run(run())
+
+
+def test_all_authenticated_routes_require_bearer_and_stable_cover_url(worker):
+    worker.jm.fetch_cover = Mock(return_value=b"cover")
+
+    async def run():
+        async with web_client(worker) as client:
+            header = client.headers.pop("authorization")
+            token = header.split()[1]
+            for url in ("/api/library", "/api/album/100", "/img/101/1", "/jmcover/100"):
+                assert (await client.get(url, params={"t": token})).status_code == 401
+                assert (await client.get(url, headers={"Authorization": token})).status_code == 401
+            worker.jm.fetch_cover.assert_not_called()
+            worker.db.add_user(43)
+            other = await client.post("/api/auth", json={"initData": signed_init_data(user_id=43)})
+            for auth in (header, "Bearer " + other.json()["token"]):
+                r = await client.get("/jmcover/100", headers={"Authorization": auth})
+                assert r.content == b"cover" and not r.url.query
+                assert r.headers["cache-control"] == "private, max-age=86400"
+            worker.jm.fetch_cover.assert_called_once_with(100)
+
+    asyncio.run(run())
+
+
+def test_cover_trimming_is_batched_and_runs_off_loop(worker, monkeypatch):
+    main = threading.get_ident()
+    started, release = threading.Event(), threading.Event()
+    calls = []
+    glob = Path.glob
+
+    def slow_glob(path, pattern):
+        if path.name == "jmcovers":
+            calls.append(threading.get_ident())
+            started.set()
+            assert release.wait(5)
+        return glob(path, pattern)
+
+    monkeypatch.setattr(web, "JM_COVER_BATCH", 2)
+    monkeypatch.setattr(web, "JM_COVER_LIMIT", 3)
+    monkeypatch.setattr(Path, "glob", slow_glob)
+    worker.jm.fetch_cover = Mock(return_value=b"cover")
+
+    async def run():
+        async with web_client(worker) as client:
+            assert (await client.get("/jmcover/1")).is_success and calls == []
+            trim = asyncio.create_task(client.get("/jmcover/2"))
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                for jm_id in (3, 4):
+                    assert (await client.get(f"/jmcover/{jm_id}")).is_success
+                assert len(calls) == 1 and calls[0] != main
+            finally:
+                release.set()
+            assert (await trim).is_success
+            assert len(list((worker.cfg.cache_dir / "jmcovers").iterdir())) == 2
+
+    asyncio.run(run())
+
+
+def test_bad_response_never_gets_immutable_header(worker):
+    worker.jm.image_bytes.return_value = b"<html>200 OK</html>"
+
+    async def run():
+        async with web_client(worker) as client:
+            r = await client.get("/img/101/1")
+            assert r.status_code == 502 and "immutable" not in r.headers.get("cache-control", "")
+            assert not worker.cache.cached_pages(101)
+
+    asyncio.run(run())
+
+
+def test_refresh_rechecks_pixels_and_only_redownloads_corrupt_page(worker, damaged_png):
+    worker.cache.ahead = 0
+    worker.cache.touch(101)
+    path = worker.cache.path(101, 1, ".png")
+    path.write_bytes(damaged_png)
+    good = worker.jm.image_bytes.return_value
+
+    async def run():
+        async with web_client(worker) as client:
+            url = "/img/101/1"
+            assert (await client.get(url)).content == damaged_png  # 头部正常，普通读取不解码像素
+            for _ in range(2):
+                r = await client.get(url, headers={"X-Cache-Refresh": "1"})
+                assert r.content == good and "immutable" in r.headers["cache-control"]
+            assert path.read_bytes() == good
+            worker.jm.image_bytes.assert_called_once()
+            assert worker.jm._chapter.call_count == 2
+
+    asyncio.run(run())
+
+
+def test_file_response_protects_slow_reader_during_cleanup(worker, monkeypatch):
+    worker.cache.ahead = 0
+    call = web.FileResponse.__call__
+
+    async def slow(response, *args):
+        assert worker.cache._locks[101] == 1
+        result = await worker.cache.cleanup(now=time.time() + 10 * 86400)
+        assert not result["expired"] and response.path.exists()
+        await call(response, *args)
+
+    monkeypatch.setattr(web.FileResponse, "__call__", slow)
+
+    async def run():
+        async with web_client(worker) as client:
+            assert (await client.get("/img/101/1")).is_success
+            assert not worker.cache._locks
+
+    asyncio.run(run())
+
+
+def test_reader_headers_track_viewport_across_chapter_image_and_progress(worker, monkeypatch):
+    def position(seq, page, reader="phone"):
+        return {"X-Reader-Id": reader, "X-Read-Seq": str(seq), "X-Read-Page": str(page)}
+
+    cache = worker.cache
+    cache.ahead = 20
+    original = worker.jm._chapter.side_effect
+
+    def many(pid):
+        ch = original(pid)
+        ch["pages"] = [ch["pages"][0]] * 200
+        return ch
+
+    worker.jm._chapter.side_effect = many
+    cache.touch(101)
+    for n in (3, 153):
+        cache.path(101, n, ".png").write_bytes(worker.jm.image_bytes.return_value)
+    queued = []
+    monkeypatch.setattr(cache, "_request", lambda pid, n, *args: queued.append(n))
+
+    async def run():
+        async with web_client(worker) as client:
+            assert (await client.get("/api/chapter/101", headers=position(10, 150))).is_success
+            assert (await client.get("/img/101/153", headers=position(10, 150))).is_success
+            assert queued[0] == 151 and queued[-1] == 170
+            queued.clear()
+            assert (await client.get("/img/101/3", headers=position(2, 3))).is_success
+            assert not queued and cache._in_window(101, 151)
+            for seq, page in [(11, 3), (10, 150)]:
+                r = await client.post("/api/progress", json={"photoId": 101, "page": page},
+                                      headers=position(seq, page))
+                assert r.is_success
+            assert worker.db.progress(42, 100)["page"] == 3
+            assert cache._in_window(101, 4) and not cache._in_window(101, 151)
+            await client.get("/api/chapter/102", headers=position(12, 1))
+            assert not cache._in_window(101, 4) and cache._in_window(102, 2)
+            await client.get("/api/chapter/101", headers=position(1, 90, "tablet"))
+            assert cache._in_window(101, 92) and cache._in_window(102, 2)
+            assert (await client.get("/img/101/3", headers=position(-1, 3))).status_code == 400
+
+    asyncio.run(run())
+
+
+def test_concurrent_refresh_only_downloads_one_copy_and_prefetches_new_urls(worker, damaged_png):
+    cache = worker.cache
+    cache.touch(101)
+    cache.path(101, 1, ".png").write_bytes(damaged_png)
+    old = worker.jm._chapter.side_effect
+
+    def updated(pid):
+        ch = old(pid)
+        if worker.jm._chapter.call_count > 1:
+            for page in ch["pages"]:
+                page["url"] = page["url"].replace("ts=1", "ts=2")
+        return ch
+
+    worker.jm._chapter.side_effect = updated
+
+    async def run():
+        async with web_client(worker) as client:
+            results = await asyncio.gather(*(client.get("/img/101/1", headers={"X-Cache-Refresh": "1"})
+                                             for _ in range(10)))
+            assert all(r.content == worker.jm.image_bytes.return_value for r in results)
+            await asyncio.gather(*cache._futures.values())
+
+    asyncio.run(run())
+    urls = [c.args[0] for c in worker.jm.image_bytes.call_args_list]
+    assert urls == ["https://img.test/101/0.png?ts=2", "https://img.test/101/1.png?ts=2"]
+    assert worker.jm._chapter.call_count == 2
+
+
+def test_cover_requests_for_the_same_book_share_one_download(worker):
+    worker.jm.fetch_cover = Mock(return_value=b"cover")
+
+    async def run():
+        async with web_client(worker) as client:
+            replies = await asyncio.gather(*(client.get("/jmcover/100") for _ in range(10)))
+            assert all(r.content == b"cover" for r in replies)
+
+    asyncio.run(run())
+    worker.jm.fetch_cover.assert_called_once_with(100)

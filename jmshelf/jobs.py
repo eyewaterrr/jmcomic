@@ -569,6 +569,10 @@ class Worker:
         spec_path = workdir / "pdf.json"
         spec_path.write_text(json.dumps(spec, ensure_ascii=False))
         vol = json.loads(await self._run_module(["jmshelf.pdf", str(spec_path)], cwd=workdir, timeout=3600))
+        if "bad_page" in vol:
+            n = vol["bad_page"]
+            await self.cache.discard_bad(Path(spec["pages"][n - 1][0]))
+            raise RuntimeError(f"第 {n} 页原图损坏，重试时将重新下载")
         path = Path(vol["path"])
         last = vol["last"]
         if (vol["first"] != first or not first <= last <= total or vol["pages"] != last - first + 1

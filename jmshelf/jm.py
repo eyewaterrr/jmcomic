@@ -1,18 +1,25 @@
 """在主进程里调用 jmcomic：搜索、取作品和章节详情、下载封面和原图（都只是网络请求，放在线程里跑）。
 
-v3 里服务器不解码图片：只下载 JM 原图，阅读页用 Canvas 还原（images.py、webapp/static/strips.js）。
+普通阅读只下载 JM 原图，阅读页用 Canvas 还原（images.py、webapp/static/strips.js）。
 """
 import asyncio
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import jmcomic
+from curl_cffi import requests
 from jmcomic import JmcomicText, JmImageTool
+
+from .images import IMAGE_EXT
 
 jmcomic.disable_jm_log()
 ALBUM_TTL = 600
 CHAPTER_TTL = 3600  # 章节详情里有图片地址和打乱参数，缓存 1 小时
+ALBUM_LIMIT = 512
+CHAPTER_LIMIT = 128
+TIMEOUT = 15
 
 # 搜索方式 → JM 接口的 main_tag
 SEARCH_BY = {"site": 0, "work": 1, "author": 2, "tag": 3, "actor": 4}
@@ -30,20 +37,76 @@ def order_param(order: str, time_range: str) -> str:
     return order
 
 
+def _new_client():
+    return jmcomic.JmOption.construct({"client": {
+        "impl": "api", "retry_times": 2,
+        "postman": {"type": "curl_cffi_session", "meta_data": {"timeout": TIMEOUT}},
+    }}).new_jm_client()
+
+
+def _cached(cache, key):
+    hit = cache.get(key)
+    if hit:
+        if hit[0] > time.monotonic():
+            cache.move_to_end(key)
+            return hit[1]
+        del cache[key]
+    return None
+
+
 class JM:
     def __init__(self):
         self._client = None
         self._lock = threading.Lock()
         self._init_lock = threading.Lock()
-        self._albums: dict[int, tuple[float, dict]] = {}
-        self._chapters: dict[int, tuple[float, dict]] = {}
+        self._albums = OrderedDict()
+        self._chapters = OrderedDict()
+        self._inflight: dict[tuple[str, int], asyncio.Task] = {}
+        self._covers = requests.Session(impersonate="chrome", discard_cookies=True)
+
+    def close(self):
+        self._covers.close()
+        if self._client is not None:
+            self._client.postman.session.close()
 
     def _cl(self):
         if self._client is None:
             with self._init_lock:  # 下载图片不拿接口锁，客户端只能建一次
                 if self._client is None:
-                    self._client = jmcomic.JmOption.construct({"client": {"impl": "api"}}).new_jm_client()
+                    self._client = _new_client()
         return self._client
+
+    async def _detail(self, kind: str, number: int, fresh: bool):
+        """合并同一详情的并发请求。取消单个等待者不影响其余读者。"""
+        if kind == "album":
+            cache, load, limit, ttl = self._albums, self._album, ALBUM_LIMIT, ALBUM_TTL
+        else:
+            cache, load, limit, ttl = self._chapters, self._chapter, CHAPTER_LIMIT, CHAPTER_TTL
+        if not fresh and (hit := _cached(cache, number)) is not None:
+            return hit
+        key = (kind, number)
+
+        async def fetch():
+            try:
+                value = await asyncio.to_thread(load, number)
+                if self._inflight.get(key) is asyncio.current_task():
+                    # 用章节号查作品时，JM 会重定向到所属作品，两个号都能命中。
+                    ids = (number, value["jm_id"]) if kind == "album" else (number,)
+                    expires = time.monotonic() + ttl
+                    for i in ids:
+                        cache[i] = (expires, value)
+                        cache.move_to_end(i)
+                    while len(cache) > limit:
+                        cache.popitem(last=False)
+                return value
+            finally:
+                if self._inflight.get(key) is asyncio.current_task():
+                    del self._inflight[key]
+
+        if key not in self._inflight:
+            task = self._inflight[key] = asyncio.create_task(fetch())
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())  # 等待者可能都已退出
+        return await asyncio.shield(self._inflight[key])
 
     @staticmethod
     def _page(result) -> dict:
@@ -86,7 +149,7 @@ class JM:
 
     @staticmethod
     def _login(username: str, password: str):
-        client = jmcomic.JmOption.construct({"client": {"impl": "api"}}).new_jm_client()
+        client = _new_client()
         client.login(username, password)
         return client
 
@@ -150,6 +213,8 @@ class JM:
         for i in range(len(photo)):
             img = photo[i]
             suffix = (img.img_file_suffix or ".webp").lower()
+            if suffix not in IMAGE_EXT:
+                suffix = ".webp"
             num = 0 if img.is_gif else JmImageTool.get_num_by_detail(img)
             pages.append({"url": img.download_url, "num": num, "ext": suffix})
         return {"photo_id": int(photo.photo_id), "jm_id": int(photo.album_id), "title": photo.name,
@@ -157,16 +222,15 @@ class JM:
 
     async def chapter(self, photo_id: int, fresh: bool = False) -> dict:
         """章节详情：所属作品、每页的图片地址、扩展名和打乱参数 num（阅读页按它还原）。缓存 1 小时。"""
-        hit = self._chapters.get(photo_id)
-        if hit and not fresh and time.time() - hit[0] < CHAPTER_TTL:
-            return hit[1]
-        chapter = await asyncio.to_thread(self._chapter, photo_id)
-        self._chapters[photo_id] = (time.time(), chapter)
-        return chapter
+        return await self._detail("chapter", photo_id, fresh)
 
     def forget_chapter(self, photo_id: int):
         """图片取不到时丢掉缓存的章节详情（图片地址可能变了），下次重新取。"""
         self._chapters.pop(photo_id, None)
+        self._inflight.pop(("chapter", photo_id), None)
+
+    def cached_chapter(self, photo_id: int) -> dict | None:
+        return _cached(self._chapters, photo_id)
 
     def image_bytes(self, url: str) -> bytes:
         """下载一张原图（不解码）。不占用接口锁：jmcomic 的客户端本来就支持多线程下载图片。"""
@@ -193,26 +257,15 @@ class JM:
 
     async def album(self, jm_id: int, fresh: bool = False) -> dict:
         """作品详情，缓存 10 分钟（Bot 和书架共用）；上传精选时用 fresh=True 取最新章节。"""
-        hit = self._albums.get(jm_id)
-        if hit and not fresh and time.time() - hit[0] < ALBUM_TTL:
-            return hit[1]
-        album = await asyncio.to_thread(self._album, jm_id)
-        # 用章节号查作品时，JM 会重定向到所属作品。
-        self._albums[jm_id] = self._albums[album["jm_id"]] = (time.time(), album)
-        return album
+        return await self._detail("album", jm_id, fresh)
 
     def cached_album(self, jm_id: int) -> dict | None:
-        hit = self._albums.get(jm_id)
-        return hit[1] if hit else None
+        return _cached(self._albums, jm_id)
 
-    @staticmethod
-    def fetch_cover(jm_id: int) -> bytes:
+    def fetch_cover(self, jm_id: int) -> bytes:
         """直接从 JM 图片服务器取竖版封面（不经过接口客户端，可以并发）。"""
-        from curl_cffi import requests
-
         for size in ("_3x4", ""):
-            resp = requests.get(JmcomicText.get_album_cover_url(str(jm_id), size=size),
-                                impersonate="chrome", timeout=15)
+            resp = self._covers.get(JmcomicText.get_album_cover_url(str(jm_id), size=size), timeout=TIMEOUT)
             if resp.status_code == 200 and resp.content[:3] == b"\xff\xd8\xff":
                 return resp.content
         raise LookupError(f"JM{jm_id} 没有封面")

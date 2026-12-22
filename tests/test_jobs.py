@@ -378,3 +378,25 @@ def test_remove_does_not_trim_replacement_while_waiting_for_telegram(worker):
     assert worker.db.pick(100)["msg_ids"] == "8"
     saved = json.loads((worker.cfg.data_dir / "meta/JM100.json").read_text())
     assert saved["pick"]["msg_ids"] == [8]
+
+
+def test_pdf_reports_broken_cached_pixels_and_retry_only_refills_that_page(worker, damaged_png):
+    worker.cache.touch(101)
+    broken = worker.cache.path(101, 1, ".png")
+    broken.write_bytes(damaged_png)
+    job_id = enqueue(worker)
+
+    async def run():
+        await worker._process(worker.db.job(job_id))
+        job = worker.db.job(job_id)
+        assert job["status"] == "queued" and "第 1 页原图损坏" in job["error"]
+        assert not broken.exists() and 101 not in worker.jm._chapters
+        assert worker.cache.path(101, 2, ".png").exists()
+        worker.client.upload_file.assert_not_awaited()
+        worker.jm.image_bytes.reset_mock()
+        await worker._process(job)
+
+    asyncio.run(run())
+    assert worker.db.job(job_id)["status"] == "done" and worker.db.pick(100)
+    worker.jm.image_bytes.assert_called_once_with("https://img.test/101/0.png?ts=1")
+    assert broken.read_bytes() == worker.jm.image_bytes.return_value

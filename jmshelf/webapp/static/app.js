@@ -54,14 +54,20 @@
 
   const notice = (text) => app.replaceChildren(el('p', { class: 'notice' }, text));
   const go = (hash) => { location.hash = hash; };
-  const jmCoverUrl = (jm) => `/jmcover/${jm}?t=${encodeURIComponent(S.token)}`;
   const openLink = (url) => {
     try { if (tg.openTelegramLink && url.startsWith('https://t.me/')) { tg.openTelegramLink(url); return; } } catch (e) { /* 旧版客户端 */ }
     window.open(url, '_blank');
   };
 
   // ---- 登录与请求 ----
-  async function login() {
+  let loggingIn = null;
+  let session = 0;
+  function login() {
+    if (!loggingIn) loggingIn = authenticate().finally(() => { loggingIn = null; });
+    return loggingIn;
+  }
+
+  async function authenticate() {
     const r = await fetch('/api/auth', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -69,26 +75,95 @@
     });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(d.detail || `登录失败（${r.status}）`);
+    session++;
     S.token = d.token;
     S.user = d.user;
     return d;
   }
 
-  async function api(path, body) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const opts = { headers: { Authorization: `Bearer ${S.token}` } };
-      if (body !== undefined) {
-        opts.method = 'POST';
-        opts.headers['Content-Type'] = 'application/json';
-        opts.body = JSON.stringify(body);
-      }
-      const r = await fetch(path, opts);
-      if (r.status === 401 && attempt === 0) { await login(); continue; }
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d.detail || `请求失败（${r.status}）`);
-      return d;
+  function checkAbort(signal) {
+    if (signal && signal.aborted) throw new DOMException('已取消', 'AbortError');
+  }
+
+  async function request(path, opts = {}) {
+    const start = session;
+    const send = () => fetch(path, { ...opts, headers: { ...opts.headers, Authorization: `Bearer ${S.token}` } });
+    checkAbort(opts.signal);
+    const r = await send();
+    checkAbort(opts.signal);
+    if (r.status !== 401) return r;
+    // 并发 401 共用一次登录。旧请求的响应可能在登录完成后才到达。
+    if (start === session) await login();
+    checkAbort(opts.signal);
+    return send();
+  }
+
+  async function api(path, body, opts = {}) {
+    if (body !== undefined) {
+      opts = { ...opts, method: 'POST', body: JSON.stringify(body),
+        headers: { ...opts.headers, 'Content-Type': 'application/json' } };
+    }
+    const r = await request(path, opts);
+    const d = await r.json().catch(() => ({}));
+    checkAbort(opts.signal);
+    if (!r.ok) throw new Error(d.detail || `请求失败（${r.status}）`);
+    return d;
+  }
+
+  // 封面共用一个观察器。滚回屏幕时可能需要重新解码，卡片移除前保留 URL。
+  const covers = new Map();
+  const coverObserver = new IntersectionObserver((entries) => {
+    for (const { target: img, isIntersecting } of entries) {
+      const item = covers.get(img);
+      if (!isIntersecting || !item || item.controller || item.url) continue;
+      coverObserver.unobserve(img);
+      loadCover(img, item);
+    }
+  }, { rootMargin: '100% 0px' });
+
+  function coverImage(jmId) {
+    const img = el('img', { alt: '' });
+    covers.set(img, { jmId });
+    coverObserver.observe(img);
+    return img;
+  }
+
+  function releaseCover(img) {
+    const item = covers.get(img);
+    if (!item) return;
+    covers.delete(img);
+    coverObserver.unobserve(img);
+    img.onload = img.onerror = null;
+    if (item.controller) item.controller.abort();
+    if (item.url) URL.revokeObjectURL(item.url);
+  }
+
+  async function loadCover(img, item) {
+    item.controller = new AbortController();
+    const { signal } = item.controller;
+    try {
+      const r = await request(`/jmcover/${item.jmId}`, { signal });
+      if (!r.ok) return releaseCover(img);
+      const blob = await r.blob();
+      if (signal.aborted || !img.isConnected) return releaseCover(img);
+      item.url = URL.createObjectURL(blob);
+      img.onload = () => {
+        item.controller = null;
+        img.onload = img.onerror = null;
+      };
+      img.onerror = () => releaseCover(img);
+      img.src = item.url;
+    } catch (e) {
+      releaseCover(img);
     }
   }
+
+  // 筛选和刷新搜索结果也会移除卡片，此时路由并未改变。
+  new MutationObserver((records) => {
+    if (covers.size && records.some((r) => r.removedNodes.length)) {
+      for (const img of covers.keys()) if (!img.isConnected) releaseCover(img);
+    }
+  }).observe(app, { childList: true, subtree: true });
 
   // ---- 路由 ----
   function parse() {
@@ -110,6 +185,7 @@
   }
 
   async function render() {
+    for (const img of covers.keys()) releaseCover(img);
     if (S.cleanup) { S.cleanup(); S.cleanup = null; }
     document.querySelectorAll('.sheet-bg').forEach((n) => n.remove());
     document.body.classList.remove('reading');
@@ -125,6 +201,7 @@
       else if (route.view === 'jobs') await renderJobs();
       else await renderLibrary();
     } catch (e) {
+      if (e.name === 'AbortError') return;
       notice(e.message || String(e));
     }
     if (S.scrollTo !== null) window.scrollTo(0, S.scrollTo);
@@ -194,7 +271,7 @@
     if (it.progress) meta.push(it.chapters > 1 ? `读到 ${it.progress.sort}-${it.progress.page}` : `读到 ${it.progress.page}`);
     return el('a', { class: 'card', href: `#/a/${it.jmId}` },
       el('div', { class: 'cover' },
-        el('img', { src: jmCoverUrl(it.jmId), loading: 'lazy', alt: '' }),
+        coverImage(it.jmId),
         it.pick ? el('span', { class: 'badge' }, '精选') : null,
         it.fav ? el('span', { class: 'badge right' }, '已收藏') : null),
       el('div', { class: 't' }, it.title || `JM${it.jmId}`),
@@ -366,7 +443,7 @@
 
     app.replaceChildren(el('div', { class: 'album' },
       el('div', { class: 'album-head' },
-        el('div', { class: 'cover' }, el('img', { src: jmCoverUrl(jm), alt: '' })),
+        el('div', { class: 'cover' }, coverImage(jm)),
         el('div', {},
           el('h2', {}, a.title),
           el('p', { class: 'muted' }, `JM${jm}`),
@@ -477,7 +554,7 @@
   function searchCard(it) {
     return el('a', { class: 'card', href: `#/jm/${it.jmId}`, 'data-jm': it.jmId },
       el('div', { class: 'cover' },
-        el('img', { src: jmCoverUrl(it.jmId), loading: 'lazy', alt: '' }),
+        coverImage(it.jmId),
         it.pick === 'done' ? el('span', { class: 'badge' }, '精选') : null,
         it.fav ? el('span', { class: 'badge right' }, '已收藏') : null),
       el('div', { class: 't' }, it.title || `JM${it.jmId}`),
@@ -897,68 +974,172 @@
   // ---- 阅读 ----
   // 服务器给的是 JM 原图（打乱过的），这里按章节接口里每页的 num 用 Canvas 还原（strips.js，算法和 jmcomic 一致）。
   // 图片请求用请求头带令牌、网址里不带：令牌每次打开都会变，放在网址里手机缓存就永远命中不了。
-  function pageLoader(photo, pages) {
-    const blobs = new Map();     // 最近用过的几页原图，翻页模式来回翻时不用重新请求
-    const pending = new Map();
-    const remember = (n, blob) => {
-      blobs.set(n, blob);
-      while (blobs.size > 8) blobs.delete(blobs.keys().next().value);
-    };
-    const getBlob = (n) => {
-      if (blobs.has(n)) { const b = blobs.get(n); blobs.delete(n); blobs.set(n, b); return Promise.resolve(b); }
-      if (pending.has(n)) return pending.get(n);
-      const job = (async () => {
-        for (let attempt = 0; ; attempt++) {
-          let r = null;
-          try { r = await fetch(`/img/${photo}/${n}`, { headers: { Authorization: `Bearer ${S.token}` } }); } catch (e) { /* 网络中断 */ }
-          if (r && r.ok) {
-            const blob = await r.blob();
-            remember(n, blob);
-            return blob;
-          }
-          if (r && r.status === 401 && attempt === 0) { await login().catch(() => {}); continue; }
-          // 503：服务器还在从 JM 下载这一页；502：JM 暂时取不到。稍等再试几次
-          if (attempt >= 5 || (r && r.status === 404)) throw new Error(r ? `HTTP ${r.status}` : '网络错误');
-          await new Promise((ok) => setTimeout(ok, 1000 * (attempt + 1)));
+  const readerId = window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  let readSeq = 0;
+  const readPosition = (page) => ({
+    'X-Reader-Id': readerId, 'X-Read-Seq': String(++readSeq), 'X-Read-Page': String(page),
+  });
+
+  function retryDelay(ms, signal) {
+    checkAbort(signal);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', cancel);
+        resolve();
+      }, ms);
+      function cancel() {
+        clearTimeout(timer);
+        reject(new DOMException('已取消', 'AbortError'));
+      }
+      signal.addEventListener('abort', cancel, { once: true });
+    });
+  }
+
+  function pageLoader(photo, pages, position) {
+    const blobs = new Map();    // 只保留最近解码成功的 8 页
+    const pending = new Map();  // 正在加载、或翻页模式预取后还没显示的页
+    let closed = false;
+
+    async function download(n, job, refresh = false) {
+      const { signal } = job.controller;
+      const opts = { signal, headers: job.headers };
+      if (refresh) {
+        opts.headers = { ...job.headers, 'X-Cache-Refresh': '1' };
+        opts.cache = 'reload';
+      }
+      for (let attempt = 0; ; attempt++) {
+        let r;
+        try {
+          r = await request(`/img/${photo}/${n}`, opts);
+          if (r.ok) return await r.blob();
+        } catch (e) {
+          if (e.name === 'AbortError') throw e;
         }
-      })().finally(() => pending.delete(n));
+        checkAbort(signal);
+        if (refresh || attempt >= 5 || (r && r.status < 500)) {
+          throw new Error(r ? `HTTP ${r.status}` : '网络错误');
+        }
+        await retryDelay(1000 * (attempt + 1), signal);
+      }
+    }
+
+    function forget(n, job) {
+      if (pending.get(n) === job) pending.delete(n);
+    }
+    function start(n) {
+      if (closed) throw new DOMException('已退出阅读', 'AbortError');
+      if (pending.has(n)) return pending.get(n);
+      // 重试和预取使用发起时的视口快照，不把请求的图片页码当成阅读位置。
+      const job = { controller: new AbortController(), headers: position() };
       pending.set(n, job);
+      job.blob = blobs.has(n) ? Promise.resolve(blobs.get(n)) : download(n, job);
       return job;
-    };
-    // 返回 { node, w, h, free }；没打乱的页（和动图）直接用 <img>，省掉一次 Canvas 复制
-    const render = async (n) => {
-      const blob = await getBlob(n);
-      const num = pages[n - 1][0];
+    }
+    function prefetch(n) {
+      if (closed || pending.has(n) || blobs.has(n)) return;
+      const job = start(n);
+      job.blob.catch(() => forget(n, job));
+    }
+    function cancel(n) {
+      const job = pending.get(n);
+      if (!job) return;
+      pending.delete(n);
+      job.controller.abort();
+    }
+    function keep(first, last) {
+      for (const n of pending.keys()) if (n < first || n > last) cancel(n);
+    }
+    function close() {
+      closed = true;
+      for (const n of pending.keys()) cancel(n);
+      blobs.clear();
+    }
+
+    async function decode(blob, num, signal) {
       if (!num || blob.type === 'image/gif') {
-        const url = URL.createObjectURL(blob);
+        let url = URL.createObjectURL(blob);
         const img = el('img', { alt: '', decoding: 'async', src: url });
-        await img.decode().catch(() => {});
-        return { node: img, w: img.naturalWidth || 1000, h: img.naturalHeight || 1400, free: () => URL.revokeObjectURL(url) };
+        // 保留到页面卸载，供 WebKit 重绘和 GIF 后续帧解码。
+        const free = () => {
+          if (!url) return;
+          img.removeAttribute('src');
+          URL.revokeObjectURL(url);
+          url = null;
+        };
+        signal.addEventListener('abort', free, { once: true });
+        try {
+          await img.decode();
+          checkAbort(signal);
+          return { node: img, w: img.naturalWidth, h: img.naturalHeight, free };
+        } catch (e) {
+          free();
+          throw e;
+        } finally {
+          signal.removeEventListener('abort', free);
+        }
       }
       const bmp = await createImageBitmap(blob);
-      const canvas = document.createElement('canvas');
-      canvas.width = bmp.width;
-      canvas.height = bmp.height;
-      const ctx = canvas.getContext('2d');
-      for (const [sy, dy, h] of strips(bmp.height, num)) ctx.drawImage(bmp, 0, sy, bmp.width, h, 0, dy, bmp.width, h);
-      bmp.close();
-      return { node: canvas, w: canvas.width, h: canvas.height, free: () => { canvas.width = 0; canvas.height = 0; } };
-    };
-    return { getBlob, render };
+      try {
+        checkAbort(signal);
+        const canvas = document.createElement('canvas');
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+        const ctx = canvas.getContext('2d');
+        for (const [sy, dy, h] of strips(bmp.height, num)) ctx.drawImage(bmp, 0, sy, bmp.width, h, 0, dy, bmp.width, h);
+        return { node: canvas, w: canvas.width, h: canvas.height, free: () => { canvas.width = 0; canvas.height = 0; } };
+      } finally {
+        bmp.close();
+      }
+    }
+
+    async function render(n) {
+      const job = start(n);
+      const { signal } = job.controller;
+      try {
+        let blob = await job.blob;
+        for (let retry = 0; ; retry++) {
+          checkAbort(signal);
+          let pg;
+          try {
+            pg = await decode(blob, pages[n - 1][0], signal);
+          } catch (e) {
+            checkAbort(signal);
+            blobs.delete(n);
+            if (retry) throw e;
+            // 同一 URL 强制刷新一次，替换浏览器里的坏缓存。
+            blob = await download(n, job, true);
+            continue;
+          }
+          if (signal.aborted) { pg.free(); checkAbort(signal); }
+          blobs.delete(n);
+          blobs.set(n, blob);
+          while (blobs.size > 8) blobs.delete(blobs.keys().next().value);
+          return pg;
+        }
+      } finally {
+        forget(n, job);
+      }
+    }
+    return { render, prefetch, cancel, keep, close };
   }
 
   async function renderReader(photo, page) {
-    const c = await api(`/api/chapter/${photo}`);
+    const controller = new AbortController();
+    S.cleanup = () => controller.abort();
+    let position = readPosition(page || 1);
+    const c = await api(`/api/chapter/${photo}`, undefined, { signal: controller.signal, headers: position });
+    checkAbort(controller.signal);
     S.parent = `#/a/${c.jmId}`;
     document.body.classList.add('reading');
     themeDark(true);
 
     const total = c.pages.length;
     let current = Math.min(Math.max(page || c.page || 1, 1), total);
-    let saved = 0;
+    if (current !== (page || 1)) position = readPosition(current);
+    let saved = null;
     let saveTimer = null;
     const mode = S.user.readMode === 'page' ? 'page' : 'scroll';
-    const loader = pageLoader(photo, c.pages);
+    const loader = pageLoader(photo, c.pages, () => position);
 
     const root = el('div', { class: mode === 'page' ? 'reader page-mode hud-hidden' : 'reader hud-hidden' });
     const counter = el('span', {}, `${current} / ${total}`);
@@ -978,16 +1159,14 @@
     };
 
     const save = (keepalive = false) => {
-      if (current === saved) return;
-      saved = current;
-      fetch('/api/progress', {
-        method: 'POST', keepalive,
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${S.token}` },
-        body: JSON.stringify({ photoId: photo, page: current }),
-      }).catch(() => {});
+      // 跳走后又回到同一页也要上报新的序号。
+      if (position === saved) return;
+      saved = position;
+      api('/api/progress', { photoId: photo, page: current }, { headers: position, keepalive }).catch(() => {});
     };
     const setCurrent = (n) => {
-      if (n === current && saved) return;
+      if (n === current && saveTimer !== null) return;
+      if (n !== current) position = readPosition(n);
       current = n;
       counter.textContent = `${n} / ${total}`;
       scrub.set(n);
@@ -1025,25 +1204,29 @@
       // 画好的页只保留屏幕附近的（上下各约 3 屏），离远了就释放 Canvas，长篇也不会占满手机内存
       const shown = new Map();
       const wanted = new Set();
+      const loading = new Map();
       const load = async (div) => {
         const n = Number(div.dataset.n);
-        if (shown.has(n) || div.dataset.busy) return;
-        div.dataset.busy = '1';
+        if (shown.has(n) || loading.has(n)) return;
+        const ticket = {};
+        loading.set(n, ticket);
         div.classList.remove('failed');
         try {
           const pg = await loader.render(n);
-          if (!wanted.has(n) || !div.isConnected) { pg.free(); return; }
+          if (!wanted.has(n) || loading.get(n) !== ticket || !div.isConnected) { pg.free(); return; }
           div.style.aspectRatio = `${pg.w} / ${pg.h}`;
           div.replaceChildren(pg.node);
           shown.set(n, pg);
         } catch (e) {
-          div.classList.add('failed');
+          if (e.name !== 'AbortError' && loading.get(n) === ticket) div.classList.add('failed');
         } finally {
-          delete div.dataset.busy;
+          if (loading.get(n) === ticket) loading.delete(n);
         }
       };
       const unload = (div) => {
         const n = Number(div.dataset.n);
+        loading.delete(n);
+        loader.cancel(n);
         const pg = shown.get(n);
         if (!pg) return;
         shown.delete(n);
@@ -1069,13 +1252,12 @@
         toggleHud();
       });
 
-      let ticking = false;
+      let frame = null;
       const onScroll = () => {
         scrub.show();
-        if (ticking) return;
-        ticking = true;
-        requestAnimationFrame(() => {
-          ticking = false;
+        if (frame !== null) return;
+        frame = requestAnimationFrame(() => {
+          frame = null;
           const hit = document.elementFromPoint(innerWidth / 2, innerHeight * 0.35);
           const pg = hit && hit.closest && hit.closest('.pg');
           if (pg) setCurrent(Number(pg.dataset.n));
@@ -1083,10 +1265,14 @@
       };
       S.scrollTo = null;
       if (current > 1) list.children[current - 1].scrollIntoView({ block: 'start' });
+      setCurrent(current);
       window.addEventListener('scroll', onScroll, { passive: true });
       teardown = () => {
         near.disconnect();
         far.disconnect();
+        if (frame !== null) cancelAnimationFrame(frame);
+        loading.clear();
+        wanted.clear();
         window.removeEventListener('scroll', onScroll);
         shown.forEach((pg) => pg.free());
         shown.clear();
@@ -1102,6 +1288,7 @@
       const show = async (n) => {
         n = Math.min(Math.max(n, 1), total);
         setCurrent(n);
+        loader.keep(n, n + 3);
         const mine = ++ticket;
         try {
           const pg = await loader.render(n);
@@ -1111,11 +1298,13 @@
           failed = false;
           stage.replaceChildren(pg.node);
         } catch (e) {
-          if (mine !== ticket) return;
+          if (mine !== ticket || e.name === 'AbortError') return;
+          if (showing) { showing.free(); showing = null; }
           failed = true;
           stage.replaceChildren(el('p', { class: 'notice' }, '这一页加载失败，点屏幕中间重试'));
+          return;
         }
-        for (let k = n + 1; k <= Math.min(total, n + 3); k++) loader.getBlob(k).catch(() => {});
+        for (let k = n + 1; k <= Math.min(total, n + 3); k++) loader.prefetch(k);
       };
       const next = () => {
         if (current < total) show(current + 1);
@@ -1162,6 +1351,7 @@
     }
 
     S.cleanup = () => {
+      loader.close();
       teardown();
       clearTimeout(saveTimer);
       save(true);

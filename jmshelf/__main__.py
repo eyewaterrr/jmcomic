@@ -70,6 +70,7 @@ async def serve(cfg):
         storage = Storage(client, cfg.fav_channel_id)
         await storage.init()
         jm = JM()
+        cleanup.callback(jm.close)
         dims = DimsRecorder(db)
         cleanup.callback(dims.flush)
         cache = PageCache(cfg.page_dir, jm, cfg.cache_mb * 1024 * 1024, cfg.cache_days, cfg.read_ahead,
