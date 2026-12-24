@@ -67,9 +67,6 @@ cd ~/projects/jmcomic
 sudo deploy/install.sh
 ```
 
-> [!NOTE]
-> v3 的代码合并进 `main` 之前，请先切到最新分支再安装：`git checkout feat/v3-hardening`。
-
 `install.sh` 会：
 
 - 创建系统用户 `jmcomic`，把代码装到 `/opt/jmcomic`，并建立独立的 Python 环境；
