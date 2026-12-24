@@ -1,167 +1,277 @@
 # JMComic · Telegram 私人漫画书库
 
-以 Telegram 为统一入口，结合服务器端内容获取、在线阅读和 PDF 精选收藏，构建个人使用的云端漫画书库。
+在 Telegram 里搜索、收藏、在线阅读 JM 漫画。想长期保存的作品可以一键生成 PDF，发到你自己的私有频道。
 
-> 当前状态：第一版已部署，正在手机上验收。
->
-> - 已完成：入库、按页在线阅读、收藏夹（收藏后自动生成 PDF）、JM 收藏夹同步、批量入库、jmcomic 自动更新、元数据导出和恢复、用户白名单、每日备份。
-> - 实测数据：[docs/environment.md](docs/environment.md)
-> - 设计：[docs/architecture.md](docs/architecture.md)
-> - 运维：[docs/operations.md](docs/operations.md)
-> - 进度：[docs/progress.md](docs/progress.md)
-> - 后续计划：[docs/roadmap.md](docs/roadmap.md)
+- **Bot 私聊**：发 JM 号或关键词就能查作品、收藏、上传精选。
+- **Mini App 书架**：在 Telegram 里直接打开，书架、搜索、阅读、任务都在里面，不用先下载整本。
+- **精选频道**：满意的作品生成 PDF 存到私有频道，JM 下架了也还能看。
 
-## 代码结构
+> [!IMPORTANT]
+> 本项目只供个人或少量授权用户自用，不面向公众提供下载服务。请只访问和保存你有权访问的内容。
 
-| 路径 | 内容 |
+## 功能
+
+| 功能 | 说明 |
 | --- | --- |
-| `jmshelf/__main__.py` | 启动入口：在同一进程里运行 Telethon Bot、任务队列和阅读页服务 |
-| `jmshelf/bot.py` | Bot 私聊：搜索、作品详情、入库、收藏、任务、用户管理 |
-| `jmshelf/jobs.py` | 任务队列：入库、收藏、每日备份 |
-| `jmshelf/tg.py` | 频道存储：并行分块上传、按字节区间读取、并行下载 |
-| `jmshelf/web.py` | 阅读页后端：身份校验、书架接口、按页图片（缓存和预取） |
-| `jmshelf/webapp/` | Mini App 前端 |
-| `jmshelf/fetch.py`、`jmshelf/pdf.py` | 两个子进程：下载图片、生成 PDF |
-| `jmshelf/pack.py` | CBZ 打包和每页偏移 |
-| `jmshelf/db.py` | SQLite 索引：书目、收藏夹、PDF 记录、任务、进度 |
-| `jmshelf/ids.py` | 从消息里识别 JM 号：链接、各种前缀、全角数字、多个号码 |
-| `jmshelf/sync.py` | JM 账号收藏夹到本地收藏夹的单向镜像 |
-| `jmshelf/meta.py` | 每本作品的元数据 JSON：导出、恢复 |
-| `jmshelf/selftest.py` | jmcomic 自检，供自动更新使用 |
-| `deploy/` | systemd 服务、jmcomic 自动更新（脚本、timer、path）、安装脚本、nginx 模板、配置示例 |
-| `tests/` | 单元测试，运行 `python -m pytest` |
+| 搜索 | Bot 里发关键词或 JM 号；书架的搜索页还支持按作品、作者、标签、角色搜索，排序、排行榜、分类浏览 |
+| 在线阅读 | 点“在线阅读”直接打开，边看边加载。默认上下滑动，可切换为左右翻页；右侧进度条拖动跳页；阅读进度自动保存 |
+| 收藏夹 | 可建多个收藏夹，按用户分开。收藏只是记下来，不会触发下载 |
+| 上传精选 | 把整本生成 PDF（过大时自动分卷）发到精选频道，在 Telegram 里点开就能看 |
+| JM 收藏夹同步 | 填入 JM 账号后，可把 JM 收藏夹同步过来，支持每日自动同步；也可以把新收藏反向加到 JM 账号（默认关闭） |
+| 多用户 | 白名单制，所有者可以在 Bot 里增删用户 |
+| 自动维护 | jmcomic 库每天自动检查更新，升级后自检，失败自动回滚；缓存自动清理 |
 
-## 一、最终目的
-
-在 Telegram 中完成“查找 → 入库 → 在线阅读 → 收藏”的完整流程：
-
-- 漫画主要归档在私人 Telegram 频道。
-- 安卓手机不用先下载整本，就能按页在线阅读。
-- 满意的作品可以一键转成 PDF，放进另一个私有的“精选”频道。
-
-服务器负责内容处理和少量缓存，不长期保存全部漫画。项目只给个人或少量授权用户使用，不面向公众提供下载服务。
-
-## 二、整体框架
+## 工作方式
 
 ```text
-Telegram 安卓 / 桌面客户端
-          │
-          ├── Bot：搜索、入库、任务进度、收藏操作
-          └── Mini App 阅读页：书架、按页阅读、进度
-                         │  HTTPS（Cloudflare → nginx）
-                VPS 应用服务（单进程 + 子进程）
-                         │
-          ┌──────────────┼──────────────────┐
-          │              │                  │
-      内容获取        书库频道（私有）      精选频道（私有）
-  jmcomic（API 端）   CBZ 归档              收藏 PDF
-                         │   两个频道都通过 MTProto 读写
-          SQLite 索引（含每页偏移）+ 小容量页面缓存
+手机 Telegram（Bot 私聊 + Mini App 书架）
+        │  HTTPS
+   你的服务器（jmcomic 服务）
+        │                     │
+   JM 接口和图片          Telegram 精选频道（PDF）
 ```
 
-图中只表示模块分工，手机不会直接连接存储。文件传输、权限校验和任务调度都由服务器统一处理。
+- 阅读时由服务器从 JM 取图并短期缓存（默认上限 2GB，7 天没打开的自动删除），手机端负责还原图片。
+- 漫画内容不长期保存在服务器上。**没上传精选的作品，JM 取不到时就看不了**，想长期保留的请上传精选。
 
-## 三、开发架构
+## 部署
 
-采用“独立业务应用 + 上游能力复用”的方式，部署在一台 Ubuntu VPS 上（1 vCPU / 2GB 内存 / 20GB 磁盘）。保持模块化，不引入微服务。
+### 1. 准备
 
-| 模块 | 主要职责 |
+**服务器**
+
+- Linux + systemd，推荐 Ubuntu 22.04 / 24.04；Python 3.10 及以上（实测 3.12）。
+- 1 核 CPU、2GB 内存即可，磁盘至少留出 3GB（缓存默认上限 2GB）。
+- 能访问 JM 的移动端接口（部分地区的 IP 会被拒绝）和 Telegram。
+- 一个指向这台服务器的 HTTPS 域名，用作阅读页地址（Telegram Mini App 要求 HTTPS）。推荐套 Cloudflare 代理。
+- 已安装 nginx、git、curl 和 Python venv：
+
+  ```bash
+  sudo apt install -y git curl nginx python3-venv
+  ```
+
+**Telegram**
+
+| 需要的东西 | 获取方式 |
 | --- | --- |
-| Telegram 交互层 | Telethon 以 Bot 身份直连 MTProto，处理搜索、入库、收藏和任务通知；通过按钮打开 Mini App 阅读页。只响应白名单用户，所有者可以在 Bot 里增删用户。 |
-| 书库与任务服务 | 管理作品、章节、归档状态和收藏状态；任务队列存在 SQLite 里，串行执行，支持去重、重试和重启后续跑。 |
-| 内容获取层 | 直接依赖 `jmcomic`（JMComic-Crawler-Python），只用移动端 API；在子进程中运行，限制线程数和内存。 |
-| Telegram 存储层 | 用同一个 Telethon 会话把 CBZ 上传到私有频道（单文件最大 2000MB），也能只读取其中某一页的字节。 |
-| 阅读服务 | FastAPI 提供阅读页和图片接口。校验 Mini App 身份后，按索引里的偏移从频道读取单页，并做预取和磁盘缓存。默认上下滑动阅读，可以切换成左右翻页。 |
-| 收藏层 | 把作品转成 PDF，发到第二个私有频道（精选频道），并记录消息 ID，避免重复上传。 |
-| 数据与缓存层 | SQLite（WAL 模式）保存书目、每页偏移、任务和阅读进度；数据库每天备份到频道；页面缓存有上限（建议 1GB）。 |
+| Bot Token | 在 [@BotFather](https://t.me/BotFather) 用 `/newbot` 创建 Bot |
+| `api_id` / `api_hash` | 登录 [my.telegram.org](https://my.telegram.org) → API development tools |
+| 精选频道 ID | 新建一个**私有频道**，把 Bot 设为管理员（需要发消息、删除消息权限）。ID 形如 `-100xxxxxxxxxx`，可以把频道里的一条消息转发给 [@userinfobot](https://t.me/userinfobot) 之类的 Bot 查看 |
+| 你的用户 ID | 给 [@userinfobot](https://t.me/userinfobot) 发消息即可看到，纯数字 |
 
-归档格式定为 CBZ：ZIP 不压缩，附 `ComicInfo.xml`，一章一个文件；多章节作品默认把所有章节一起入库。收藏一律存为 PDF。
+### 2. 安装
 
-**频道与私聊的分工：**
+```bash
+git clone https://github.com/eyewaterrr/jmcomic.git ~/projects/jmcomic
+cd ~/projects/jmcomic
+sudo deploy/install.sh
+```
 
-- 和 Bot 的私聊是操作台：用来搜索、入库、看进度和接收通知。
-- 书库频道是书架：每本书一条帖子，带封面、标题和“在线阅读”按钮。
-- 精选频道只放收藏的 PDF。
+`install.sh` 会：
 
-几处分开，清理私聊不会误删书库，频道也方便按书浏览和搜索。
+- 创建系统用户 `jmcomic`，把代码装到 `/opt/jmcomic`，并建立独立的 Python 环境；
+- 生成配置文件 `/etc/jmcomic/jmcomic.env`（已存在时不会覆盖）；
+- 安装 systemd 服务，并启用 jmcomic 每日自动更新。
 
-**为什么不用官方 Bot API 传文件：**
+它**不会**自动启动或重启主服务。
 
-- 官方 Bot API 上传最多 50MB、下载最多 20MB。实测一本 53 页的作品就有 22MB，长篇必然超限。
-- 自建 Bot API Server 能放宽大小限制，但读取时仍要把整个文件下载到本机，而服务器只剩约 5GB 磁盘。
-- MTProto 没有以上两个问题。
+### 3. 填写配置
 
-## 四、核心使用流程
+```bash
+sudo nano /etc/jmcomic/jmcomic.env
+```
 
-**入库：**
+必填项：
 
-1. 用户发 JM 号，或在搜索结果里点“入库”。
-2. 服务器在子进程里下载并解码图片。
-3. 打包成 CBZ，记录每页在文件中的偏移。
-4. 上传到私人频道。
-5. 写入索引，通知用户，删除本地工作文件。
-
-**阅读：** 用户在私聊或频道帖子上点“在线阅读”，在 Telegram 里打开 Mini App。手机请求第 N 页时，服务器先查页面缓存；没命中就只从频道读取这一页的字节，同时预取后面几页。不需要先取回整本，阅读进度保存在服务端。
-
-**收藏：** 用户点“收藏”。服务器从书库频道取回整本到临时目录，转成 PDF，发到精选频道，然后删除临时文件。整个过程不经过手机，也不删除书库频道里的原归档。在 TG 里点开精选频道的 PDF 就能看；收藏的作品也照常可以在 Mini App 里按页阅读。
-
-## 五、关键边界
-
-**云端阅读：** 指手机不用预先下载整本文件，不代表没有网络传输。每一页都要经服务器从 Telegram 中转，翻页速度取决于服务器到 Bot 所在数据中心的延迟，靠预取来弥补。首屏速度要等阶段 0 实测后再下结论。
-
-**归档与阅读：** Telegram 归档和网页阅读是两个独立的能力，由本项目负责把它们连起来。
-
-**精选收藏：** 精选频道和书库频道都在 Telegram 上，存储方式相同，只是改存 PDF、单独归类，并不是独立于 Telegram 的备份。以后如果需要独立备份，再另选外部存储。
-
-**访问权限：**
-
-- 频道是私人的，不等于阅读接口可以公开访问。Bot 和阅读页都要校验 Telegram 用户身份，并检查白名单。目前白名单里只有所有者一人，保留新增用户的功能。
-- 本仓库是公开仓库。密钥、会话文件、数据库、频道 ID 和漫画文件一律不提交。
-- 只管理有权访问和保存的内容，不绕过任何访问权限。
-
-## 六、开发阶段
-
-| 阶段 | 目标 |
+| 配置 | 说明 |
 | --- | --- |
-| 0. 技术验证 | 用真实的 Bot 和私有频道验证：MTProto 大文件上传、按页读取的延迟、Mini App 身份校验、安卓端的打开效果。 |
-| 1. 最小可用书库 | 打通搜索、下载、CBZ 打包、频道归档和索引；完成白名单、任务队列、去重和数据库备份。 |
-| 2. 云端阅读 | 完成 Mini App 阅读页、按页读取与预取、页面缓存和进度记录。 |
-| 3. 精选收藏 | 完成 PDF 转换、发布到精选频道、收藏书架和失败重试。 |
-| 4. 体验完善 | 完善书架、搜索与筛选、索引重建工具和日常维护。 |
+| `TG_BOT_TOKEN` | Bot Token |
+| `TG_API_ID`、`TG_API_HASH` | my.telegram.org 申请的 api_id / api_hash |
+| `TG_FAV_CHANNEL_ID` | 精选频道 ID，形如 `-100xxxxxxxxxx` |
+| `TG_OWNER_ID` | 你的 Telegram 用户 ID，自动成为所有者和白名单第一位 |
+| `JM_PUBLIC_URL` | 阅读页网址，如 `https://comic.example.com`，不带结尾斜杠。留空则不显示“在线阅读”和“书架”按钮 |
 
-首期不开发独立的安卓客户端，也不引入 AI 推荐、复杂的多租户或多平台聊天接入。先打通个人使用的完整流程，再按实际需求扩展。
+可选项（不填就用默认值）：
 
-## 七、参考项目与官方文档
-
-以下链接按用途分类，供选型和开发参考。**列为参考不代表已经集成，也不代表这些项目与本仓库有官方合作关系。**
-
-### 核心依赖
-
-| 项目 | 仓库地址 | 用途 |
+| 配置 | 默认值 | 说明 |
 | --- | --- | --- |
-| **JMComic-Crawler-Python** | [hect0x7/JMComic-Crawler-Python](https://github.com/hect0x7/JMComic-Crawler-Python) | 内容获取核心（搜索、详情、下载与解码）。直接依赖并跟踪上游更新，只用移动端 API。 |
-| **Telethon** | [codeberg.org/Lonami/Telethon](https://codeberg.org/Lonami/Telethon) | MTProto 客户端，负责 Bot 对话、大文件上传和按偏移下载。GitHub 仓库已归档，开发迁到了 Codeberg。 |
-| **img2pdf** | [josch/img2pdf](https://gitlab.mister-muffin.de/josch/img2pdf) | 把 JPEG 原样封装进 PDF，不再二次压缩。 |
+| `JM_USERNAME`、`JM_PASSWORD` | 空 | JM 账号，用于同步 JM 收藏夹，只保存在这台服务器上 |
+| `JM_HTTP_PORT` | `8730` | 阅读页本地端口，nginx 反代到这里 |
+| `JM_CACHE_MB` | `2048` | 图片缓存上限（MB） |
+| `JM_CACHE_DAYS` | `7` | 超过多少天没打开的章节从缓存删除 |
+| `JM_READ_AHEAD` | `20` | 阅读时往后预读的页数 |
+| `JM_IMAGE_THREADS` | `4` | 同时从 JM 下载的图片数，单核机器不建议调大 |
+| `JM_PDF_QUALITY` | `85` | 精选 PDF 的 JPEG 质量 |
+| `JM_PDF_VOLUME_MB` | `300` | 精选 PDF 单卷上限（MB），超过自动分卷 |
 
-### 参考与备选
+修改配置后需要重启服务：`sudo systemctl restart jmcomic`。
 
-| 项目 | 仓库地址 | 说明 |
-| --- | --- | --- |
-| **jm-view-server** | [hect0x7/jm-view-server](https://github.com/hect0x7/jm-view-server) | 参考它的阅读交互：下拉、翻页、双页、进度记忆。它面向本地文件夹，并带文件管理功能，所以不直接部署。 |
-| **python-telegram-bot** | [python-telegram-bot/python-telegram-bot](https://github.com/python-telegram-bot/python-telegram-bot) | 备选：如果更习惯它的对话写法，可以让它只负责交互，文件仍交给 Telethon。 |
-| **Telegram Bot API Server** | [tdlib/telegram-bot-api](https://github.com/tdlib/telegram-bot-api) | 备选：未采用，原因见第三节。 |
-| **ComicInfo** | [anansi-project/comicinfo](https://github.com/anansi-project/comicinfo) | CBZ 内 `ComicInfo.xml` 元数据的格式规范。 |
-| **JM-Cosmos II** | [GEMILUXVII/astrbot_plugin_jm_cosmos](https://github.com/GEMILUXVII/astrbot_plugin_jm_cosmos) | 参考它在聊天机器人里做搜索、打包、发送、权限管理和任务通知的方式。 |
-| **JM-PDF-plugin** | [AmethystTim/JM-PDF-plugin](https://github.com/AmethystTim/JM-PDF-plugin) | 参考它的 PDF 生成、缓存和按章节下载。 |
-| **jmcomic-ai** | [hect0x7/jmcomic-ai](https://github.com/hect0x7/jmcomic-ai) | 可选的 MCP / Agent Skills 扩展，不在首期范围内。 |
+### 4. 配置 nginx
 
-### 官方文档
+以 [`deploy/nginx-jmcomic.conf`](deploy/nginx-jmcomic.conf) 为模板：
 
-- [JMComic-Crawler-Python 使用文档](https://jmcomic.readthedocs.io/zh-cn/latest/)：上游库的接口和配置。
-- [Telegram MTProto 文件上传与下载](https://core.telegram.org/api/files)：分块上传，以及按偏移下载的规则。
-- [Telegram Bot API](https://core.telegram.org/bots/api)：Bot 消息、按钮和文件大小限制。
-- [Telegram Mini Apps](https://core.telegram.org/bots/webapps)：Mini App 的入口、交互，以及 `initData` 身份校验。
-- [Telethon 文档](https://docs.telethon.dev)：以 Bot 身份登录、发送文件、`iter_download`。
-- [Telegram Mini Apps 直达链接](https://core.telegram.org/bots/webapps#direct-link-mini-apps)：用 `startapp` 参数直接打开某一本。
+```bash
+sudo cp deploy/nginx-jmcomic.conf /etc/nginx/sites-available/jmcomic
+sudo nano /etc/nginx/sites-available/jmcomic      # 替换 __DOMAIN__、__CERT__、__KEY__
+sudo ln -s /etc/nginx/sites-available/jmcomic /etc/nginx/sites-enabled/
+sudo nginx -t && sudo systemctl reload nginx
+```
 
-**选型原则：** 优先复用成熟的上游组件。新增代码主要负责四件事：Telegram 存储桥接、书库索引、按页阅读和 PDF 收藏。首期不引入不必要的 AI Agent 或多平台机器人功能。
+> [!WARNING]
+> 模板里的 `include /etc/nginx/cloudflare-realip.conf;` 和 `if ($cf_origin_ok = 0) ...` 两行用于“只允许 Cloudflare 回源”，依赖你服务器上已有的配置。如果没有这份配置，请删掉这两行，或换成你自己的访问限制，否则 `nginx -t` 会报错。
+
+使用 Cloudflare 时，在 Cloudflare 里为阅读页子域名添加记录并开启代理（橙色云朵）。
+
+### 5. 启动
+
+```bash
+sudo systemctl enable --now jmcomic
+journalctl -u jmcomic -f        # 看到 “Bot @xxx 已登录” 即启动成功
+```
+
+### 6. 在 BotFather 启用 Mini App
+
+精选频道帖子上的“在线阅读”按钮需要启用 Main Mini App 才能打开：
+
+1. 在 @BotFather 发送 `/mybots`，选择你的 Bot。
+2. 进入 **Bot Settings → Configure Mini App → Enable Mini App**。
+3. 发送阅读页网址（即 `JM_PUBLIC_URL`）。
+
+Bot 私聊里的按钮和左下角的“书架”菜单不依赖这一步。
+
+### 7. 验证
+
+给 Bot 发 `/start`，能看到使用说明和“打开书架”按钮；再发 `/status`，能看到运行状态、版本和缓存信息，就部署完成了。
+
+## 使用
+
+### Bot 私聊
+
+直接发送：
+
+| 发送内容 | 效果 |
+| --- | --- |
+| 一个 JM 号 | 显示作品详情（带封面），可在线阅读、收藏、上传精选。支持 `1485198`、`JM1485198`、`#JM1485198`、`禁漫 1485198`、全角数字、作品链接等写法 |
+| 多个 JM 号 | 用空格、逗号或换行隔开，可以一起收藏 |
+| 其他文字 | 按关键词搜索 |
+
+命令：
+
+| 命令 | 说明 |
+| --- | --- |
+| `/library` | 打开书架 |
+| `/jobs` | 查看任务（上传精选的进度） |
+| `/author 作者名` | 按作者搜索（作品详情里也可以直接点作者） |
+| `/search 关键词` | 按关键词搜索 |
+| `/help` | 使用说明 |
+
+仅所有者可用：
+
+| 命令 | 说明 |
+| --- | --- |
+| `/status` | 运行状态、版本、缓存和流量 |
+| `/jmsync` | 同步 JM 账号收藏夹 |
+| `/users` | 查看用户 |
+| `/adduser 用户ID` | 添加用户（对方需先给 Bot 发一条消息才能收到通知） |
+| `/deluser 用户ID` | 删除用户 |
+| `/remove JM号` | 删除这本的精选，或清理失败任务的残留 |
+
+不在白名单里的用户发消息，Bot 不会回应。
+
+### 书架（Mini App）
+
+从 Bot 左下角的“书架”菜单或“打开书架”按钮进入：
+
+- **书架**：收藏过和读过的作品，可按全部 / 已收藏 / 未收藏筛选，按收藏夹分组；收藏夹的新建、改名、删除也在这里。
+- **搜索**：按作品、作者、标签、角色搜索，支持排序、时间筛选、排行榜和分类浏览，滚动自动加载。
+- **作品页**：查看章节，收藏或取消收藏，上传精选并查看进度。
+- **阅读器**：默认上下滑动，可切换左右翻页；滚动时右侧出现进度条，拖动可跳页；阅读进度自动保存，下次接着看。
+- **任务**：查看上传精选的任务进度。
+
+### 上传精选
+
+在 Bot 的作品详情或书架的作品页点“上传精选”。服务器会取齐整本图片，生成 PDF（超过单卷上限时分卷），发到精选频道。每条帖子带“在线阅读”按钮。
+
+### 同步 JM 收藏夹
+
+1. 在配置里填写 `JM_USERNAME`、`JM_PASSWORD`，重启服务。
+2. 在 Bot 里发 `/jmsync`，确认统计后点“开始同步”。JM 的收藏夹会以“JM·”开头出现在书架里。同步只改这些收藏夹，不会下载或生成 PDF。
+3. 同一条消息里可以打开“每日自动同步”和“反向同步到 JM”（新收藏自动加进 JM 账号的默认收藏，只加不删，默认关闭）。
+
+## 日常维护
+
+```bash
+systemctl status jmcomic              # 查看状态
+journalctl -u jmcomic -f              # 实时日志
+sudo systemctl restart jmcomic        # 重启
+```
+
+**更新到最新版：**
+
+```bash
+cd ~/projects/jmcomic && git pull
+sudo deploy/install.sh
+sudo systemctl restart jmcomic
+```
+
+从 v1.1 升级时，数据库会在启动时自动迁移（会先留一份备份），详细步骤见 [运维手册](docs/operations.md#4-从-v11-升级到-v3)。
+
+**jmcomic 自动更新：** 每天 04:30 检查一次，从 JM 下载出错时也会立即检查。同一大版本内自动升级并自检，自检失败自动装回原版本；遇到大版本只私聊提醒你。
+
+```bash
+sudo systemctl start jmcomic-update                               # 立即检查一次
+sudo systemctl disable --now jmcomic-update.timer jmcomic-update.path   # 暂停自动更新
+```
+
+**备份：** 需要备份的只有 `/var/lib/jmcomic/jmshelf.db`（数据库）和 `/etc/jmcomic/`（配置）。另外每本作品在 `/var/lib/jmcomic/meta/` 有一份元数据 JSON，可用于迁移到新服务器后恢复，方法见 [运维手册](docs/operations.md#8-备份与恢复)。图片缓存不用备份。
+
+**文件位置：**
+
+| 位置 | 内容 |
+| --- | --- |
+| `/opt/jmcomic` | 程序和 Python 环境 |
+| `/etc/jmcomic/jmcomic.env` | 配置和密钥 |
+| `/var/lib/jmcomic` | 数据库、Bot 登录凭证、缓存、封面、元数据 |
+
+**卸载：**
+
+```bash
+sudo systemctl disable --now jmcomic jmcomic-update.timer jmcomic-update.path
+sudo rm /etc/systemd/system/jmcomic.service /etc/systemd/system/jmcomic-update.* && sudo systemctl daemon-reload
+sudo rm /etc/nginx/sites-enabled/jmcomic /etc/nginx/sites-available/jmcomic && sudo systemctl reload nginx
+```
+
+确认不再需要后，再删除 `/var/lib/jmcomic`、`/etc/jmcomic`、`/opt/jmcomic`。
+
+## 常见问题
+
+**Bot 不回复？**
+确认发消息的账号在白名单里（所有者就是 `TG_OWNER_ID`），再看 `journalctl -u jmcomic -n 50` 有没有报错。
+
+**没有“在线阅读”或“书架”按钮？**
+`JM_PUBLIC_URL` 没填。填好后重启服务。
+
+**频道帖子上的“在线阅读”点了打不开？**
+还没在 BotFather 启用 Main Mini App，见部署第 6 步。
+
+**阅读页打不开或一直转圈？**
+检查域名解析、证书和 nginx 配置（`sudo nginx -t`），以及服务是否在运行。
+
+**某本作品看不了？**
+阅读依赖 JM 在线。JM 下架或暂时访问不了的作品，只有已上传精选的才能在频道里看。
+
+**用脚本测试接口返回 403？**
+套了 Cloudflare 时，Python 自带的请求库会被当成爬虫拦下，请用 curl 或浏览器测试。手机 Telegram 里打开不受影响。
+
+## 更多文档
+
+- [运维手册](docs/operations.md)：完整的运维命令、升级、备份恢复、缓存调整
+- [设计说明](docs/architecture.md)、[进度](docs/progress.md)、[后续计划](docs/roadmap.md)、[服务器实测数据](docs/environment.md)
+
+## 致谢
+
+- [JMComic-Crawler-Python](https://github.com/hect0x7/JMComic-Crawler-Python)：JM 内容获取
+- [Telethon](https://codeberg.org/Lonami/Telethon)：Telegram MTProto 客户端
+- [img2pdf](https://gitlab.mister-muffin.de/josch/img2pdf)：无损生成 PDF
+
+本项目与以上项目没有官方合作关系。
