@@ -132,3 +132,81 @@ def test_chapter_suffix_is_restricted(client, monkeypatch):
                   for s in (".PNG", ".JpEg", "../.jpg", ".jpg/../../x", None, ".exe"))
     monkeypatch.setattr(client, "_cl", lambda: SimpleNamespace(get_photo_detail=lambda *args: photo))
     assert [p["ext"] for p in client._chapter(1)["pages"]] == [".png", ".jpeg"] + [".webp"] * 4
+
+
+@pytest.mark.parametrize("raw,expected", [
+    # 空格默认 AND（既要 a 又要 b），兼容显式 +
+    ("原神", "+原神"),
+    ("原神 纯爱", "+原神 +纯爱"),
+    ("+原神 +纯爱", "+原神 +纯爱"),
+    ("原神 +纯爱 甘雨", "+原神 +纯爱 +甘雨"),
+    # 前缀 - 排除（要 a 但不要 b / 纯排除）
+    ("原神 -NTR", "+原神 -NTR"),
+    ("原神 纯爱 -NTR -猎奇", "+原神 +纯爱 -NTR -猎奇"),
+    ("-NTR", "-NTR"),
+    ("-NTR -猎奇", "-NTR -猎奇"),
+    # 全角运算符（＋、－、｜）与全角空格（\u3000）归一化
+    ("＋原神\u3000纯爱\u3000－NTR", "+原神 +纯爱 -NTR"),
+    ("原神｜崩坏", "原神 崩坏"),
+    ("原神｜崩坏　－NTR", "原神 崩坏 -NTR"),
+    # 显式 OR（|、紧贴 a|b、独立大小写不敏感 OR）及 OR + 排除组合
+    ("原神 | 崩坏", "原神 崩坏"),
+    ("原神|崩坏", "原神 崩坏"),
+    ("原神 OR 崩坏", "原神 崩坏"),
+    ("原神 or 崩坏 -NTR", "原神 崩坏 -NTR"),
+    ("+原神 | +崩坏 -纯爱 -NTR", "原神 崩坏 -纯爱 -NTR"),
+    ("order for actor", "+order +for +actor"),  # 词内含 or 不触发布尔 OR
+    # 引号短语（JM 接口对字面双引号做 HTML 转义会导致 0 结果，内部保护运算符并拆分为有效词项）
+    ('"genshin impact"', "+genshin +impact"),
+    ('"genshin impact" -ntr', "+genshin +impact -ntr"),
+    ('原神 -"纯爱"', "+原神 -纯爱"),
+    ('"a | b" c', "+a +b +c"),
+    ('"OR" 原神', "+OR +原神"),
+    ('"-ntr" 原神', "+ntr +原神"),
+    ('原神 "未闭合短语', "+原神 +未闭合短语"),
+    # 词内连字符与后缀符号保留
+    ("re-zero", "+re-zero"),
+    ("re-zero spider-man -jm-123456", "+re-zero +spider-man -jm-123456"),
+    ("我才不是藍色大肥魚-有花無實", "+我才不是藍色大肥魚-有花無實"),
+    ("C++", "+C++"),
+    # 作者/社团/作品名带括号、未闭合括号或 MySQL 布尔特殊字符时安全拆分不报错
+    ("社团 (作者)", "+社团 +作者"),
+    ("Circle(Author)", "+Circle +Author"),
+    ("社团 (作者", "+社团 +作者"),
+    ("ml (ml)", "+ml"),
+    ("John   Doe", "+John +Doe"),
+    ("A & B", "+A +B"),
+    ("user@twitter <tag> ~noise *wild", "+user +twitter +tag +noise +wild"),
+    # 独立孤立运算符忽略；空查询或纯符号返回空串
+    ("原神 -", "+原神"),
+    ("- 原神 +", "+原神"),
+    ("原神 |", "+原神"),
+    ("| 原神", "+原神"),
+    ("原神 OR", "+原神"),
+    ("OR", "+OR"),
+    ("-", ""),
+    ("+", ""),
+    ("|", ""),
+    ("+ - | ()", ""),
+    ("   \u3000  ", ""),
+])
+def test_format_search_query(raw, expected):
+    assert jm.format_search_query(raw) == expected
+
+
+def test_jm_search_applies_formatted_boolean_query_and_short_circuits_empty(client, monkeypatch):
+    raw_result = SimpleNamespace(total="2", page_count=1, content=[("100", {"name": "作品", "author": "作者"})])
+    api_search = Mock(return_value=raw_result)
+    monkeypatch.setattr(client, "_cl", lambda: SimpleNamespace(search=api_search))
+
+    res = client._search("原神 纯爱 -NTR", 2, by="site", order="mv", time_range="w")
+    api_search.assert_called_once_with("+原神 +纯爱 -NTR", 2, 0, "mv_w", "a", "0", None)
+    assert res["total"] == 2 and res["items"][0]["jm_id"] == 100
+
+    api_search.reset_mock()
+    client._search("社团 (作者)", 1, by="author")
+    api_search.assert_called_once_with("+社团 +作者", 1, 2, "mr", "a", "0", None)
+
+    api_search.reset_mock()
+    assert client._search(" - ", 1) == {"total": 0, "pages": 0, "items": []}
+    api_search.assert_not_called()

@@ -3,6 +3,7 @@
 普通阅读只下载 JM 原图，阅读页用 Canvas 还原（images.py、webapp/static/strips.js）。
 """
 import asyncio
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -29,6 +30,91 @@ ORDERS = ("mr", "mv", "mp", "tf")
 TIMES = ("a", "t", "w", "m")
 # 分类浏览：cosplay、英文站在移动端会退回成“同人”“全部”，不提供
 CATEGORIES = ("0", "doujin", "single", "short", "another", "hanman", "meiman", "3D")
+
+
+_SEARCH_SPACES = re.compile(r"[\s\u3000]+")
+_MYSQL_DELIMS = str.maketrans({ch: " " for ch in '()<>~@"&|｜'})
+
+
+def _clean_search_words(text: str) -> list[str]:
+    out = []
+    for raw in text.translate(_MYSQL_DELIMS).split():
+        word = raw.lstrip("+-*＋－")
+        if word:
+            out.append(word)
+    return out
+
+
+def format_search_query(query: str) -> str:
+    """把搜索词转成 JM 接口支持的布尔查询：空格为 AND（+），前缀 - 为排除，| 或 OR 为或。"""
+    s = _SEARCH_SPACES.sub(" ", query or "").strip()
+    if not s:
+        return ""
+
+    raw_tokens: list[tuple[str, list[str], bool]] = []
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch == " ":
+            i += 1
+            continue
+        if ch in ("|", "｜"):
+            raw_tokens.append(("OR", [], False))
+            i += 1
+            continue
+
+        op = None
+        if ch in ("+", "＋", "-", "－"):
+            nxt = s[i + 1] if i + 1 < n else ""
+            if not nxt or nxt in (" ", "|", "｜"):
+                i += 1
+                continue
+            op = "-" if ch in ("-", "－") else "+"
+            i += 1
+
+        if i < n and s[i] == '"':
+            i += 1
+            end = s.find('"', i)
+            if end == -1:
+                phrase, i = s[i:], n
+            else:
+                phrase, i = s[i:end], end + 1
+            words = _clean_search_words(phrase)
+            if words:
+                raw_tokens.append(("TERM", words, op == "-"))
+            continue
+
+        start = i
+        while i < n and s[i] not in (" ", "|", "｜", '"'):
+            i += 1
+        word = s[start:i]
+        if op is None and word.upper() == "OR":
+            raw_tokens.append(("OR_KW", ["OR"], False))
+            continue
+        words = _clean_search_words(word)
+        if words:
+            raw_tokens.append(("TERM", words, op == "-"))
+
+    has_other_pos = any(kind == "TERM" and not neg for kind, _, neg in raw_tokens)
+    clauses: list[list[str]] = [[]]
+    neg_words: list[str] = []
+    for kind, words, neg in raw_tokens:
+        if kind == "OR" or (kind == "OR_KW" and has_other_pos):
+            if clauses[-1]:
+                clauses.append([])
+        elif neg:
+            neg_words.extend(words)
+        else:
+            clauses[-1].extend(words)
+
+    pos_clauses = [c for c in clauses if c]
+    pos_words = list(dict.fromkeys(w for c in pos_clauses for w in c))
+    neg_words = list(dict.fromkeys(neg_words))
+    if len(pos_clauses) >= 2:
+        parts = [*pos_words, *(f"-{w}" for w in neg_words)]
+    else:
+        parts = [*(f"+{w}" for w in pos_words), *(f"-{w}" for w in neg_words)]
+    return " ".join(parts)
 
 
 def order_param(order: str, time_range: str) -> str:
@@ -115,8 +201,11 @@ class JM:
         return {"total": int(result.total), "pages": result.page_count, "items": items}
 
     def _search(self, query: str, page: int, by: str = "site", order: str = "mr", time_range: str = "a") -> dict:
+        formatted = format_search_query(query)
+        if not formatted:
+            return {"total": 0, "pages": 0, "items": []}
         with self._lock:
-            result = self._cl().search(query, page, SEARCH_BY.get(by, 0), order_param(order, time_range),
+            result = self._cl().search(formatted, page, SEARCH_BY.get(by, 0), order_param(order, time_range),
                                        "a", "0", None)
         return self._page(result)
 
