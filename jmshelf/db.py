@@ -545,6 +545,10 @@ class DB:
             (user_id, jm_id, photo_id, page, _now()),
         )
 
+    def delete_progress(self, user_id: int, jm_id: int) -> bool:
+        cur = self.conn.execute("DELETE FROM progress WHERE user_id=? AND jm_id=?", (user_id, jm_id))
+        return cur.rowcount > 0
+
     # ---- jobs ----
     def add_job(self, kind: str, jm_id: int, user_id: int, chat_id: int | None,
                 msg_id: int | None = None) -> tuple[int, bool]:
@@ -574,6 +578,9 @@ class DB:
     def failed_publish(self, jm_id: int):
         return self._one("SELECT * FROM jobs WHERE kind='publish' AND jm_id=? AND status='failed' "
                          "AND progress_data!='' ORDER BY id DESC LIMIT 1", jm_id)
+
+    def latest_publish_job(self, jm_id: int):
+        return self._one("SELECT * FROM jobs WHERE kind='publish' AND jm_id=? ORDER BY id DESC LIMIT 1", jm_id)
 
     def clear_checkpoint(self, job) -> bool:
         cur = self.conn.execute(
