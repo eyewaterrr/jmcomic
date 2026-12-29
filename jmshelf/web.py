@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import ids, ui
 from .jm import CATEGORIES, ORDERS, SEARCH_BY, TIMES
-from .jobs import JobError
+from .jobs import JobError, _checkpoint
 
 log = logging.getLogger(__name__)
 
@@ -151,6 +151,18 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
         return [{"id": f["id"], "name": f["name"], "source": f["source"], "default": bool(f["is_default"]),
                  "count": f["count"]} for f in db.folders(uid)]
 
+    def is_owner(uid: int) -> bool:
+        return (row := db.user(uid)) is not None and row["role"] == "owner" and uid == cfg.owner_id
+
+    def checkpoint_status(job) -> tuple[bool, str]:
+        if not job or not job["progress_data"]:
+            return False, ""
+        try:
+            worker._check_checkpoint(_checkpoint(job))
+        except JobError as e:
+            return True, str(e)
+        return False, worker.partial_notice(job)
+
     def pick_state(jm_id: int) -> str:
         if db.pick(jm_id):
             return "done"
@@ -159,6 +171,23 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
     def pick_link(jm_id: int) -> str | None:
         row = db.pick(jm_id)
         return ui.pick_link(worker.storage, row) if row else None
+
+    def failed_publish_of(uid: int, jm_id: int, state: str) -> dict | None:
+        if state != "none":
+            return None
+        row = db.latest_publish_job(jm_id)
+        if not row or row["status"] != "failed":
+            return None
+        cp_job = row if row["progress_data"] else db.failed_publish(jm_id)
+        has_cp = bool(cp_job)
+        blocked, notice = checkpoint_status(cp_job) if has_cp else (False, "")
+        return {
+            "jobId": row["id"],
+            "error": row["error"],
+            "hasCheckpoint": has_cp,
+            "blocked": blocked,
+            "notice": notice if (has_cp and is_owner(uid)) else "",
+        }
 
     # ---- 书架 ----
     @app.get("/api/library")
@@ -170,10 +199,20 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
             read = db.chapter(a["p_photo"]) if a["p_photo"] else None
             folder_ids = [int(x) for x in a["folder_ids"].split(",")] if a["folder_ids"] else []
             items.append({
-                "jmId": a["jm_id"], "title": a["title"], "chapters": a["chapter_count"], "pages": a["pages"],
+                "jmId": a["jm_id"], "title": a["title"],
+                "authors": json.loads(a["authors"] or "[]"),
+                "works": json.loads(a["works"] or "[]"),
+                "tags": json.loads(a["tags"] or "[]"),
+                "chapters": a["chapter_count"], "pages": a["pages"],
                 "fav": bool(folder_ids), "folders": folder_ids, "pick": bool(a["pick"]),
-                "progress": {"photoId": a["p_photo"], "page": a["p_page"], "sort": read["sort"] if read else 1}
-                if a["p_photo"] else None,
+                "progress": {
+                    "photoId": a["p_photo"],
+                    "page": a["p_page"],
+                    "sort": read["sort"] if read else 1,
+                    "updatedAt": int(a["p_at"] or 0),
+                    "chapterTitle": read["title"] if read else "",
+                    "chapterPages": int(read["page_count"] or 0) if read else 0,
+                } if a["p_photo"] else None,
             })
         return {"items": items, "folders": folder_list(uid)}
 
@@ -212,6 +251,7 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
         known = {c["photo_id"]: c for c in db.chapters(jm_id)}
         member = {f["id"] for f in db.album_folders(uid, jm_id)}
         p = db.progress(uid, jm_id)
+        p_state = pick_state(jm_id)
         return {
             "jmId": jm_id, "title": a["title"], "authors": a["authors"], "works": a["works"], "tags": a["tags"],
             "pageCount": a["page_count"], "offline": offline,
@@ -222,8 +262,9 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
             } for c in a["chapters"]],
             "fav": bool(member),
             "folders": [dict(f, member=f["id"] in member) for f in folder_list(uid)],
-            "pick": pick_state(jm_id), "pickLink": pick_link(jm_id),
+            "pick": p_state, "pickLink": pick_link(jm_id),
             "pickProgress": worker.progress_for("publish", jm_id),
+            "failedPublish": failed_publish_of(uid, jm_id, p_state),
             "progress": {"photoId": p["photo_id"], "page": p["page"]} if p else None,
         }
 
@@ -269,6 +310,40 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
             return {"result": await worker.publish(uid, jm_id_of(await body(request)))}
         except JobError as e:
             raise HTTPException(409, str(e))
+
+    @app.post("/api/publish/clear-checkpoint")
+    async def api_publish_clear_checkpoint(request: Request):
+        uid = auth(request)
+        if not is_owner(uid):
+            raise HTTPException(403, "只有所有者能清除上传断点")
+        data = await body(request)
+        jm_id = worker.known_id(jm_id_of(data))
+        if db.pick(jm_id) or db.active_job("publish", jm_id):
+            raise HTTPException(409, "作品已上传或已在队列中")
+        job = db.failed_publish(jm_id)
+        if not job or not db.clear_checkpoint(job):
+            raise HTTPException(409, "没有可清除的上传断点，请刷新后重试")
+        if bool(data.get("retry")):
+            try:
+                result = await worker.publish(uid, jm_id)
+            except JobError as e:
+                raise HTTPException(409, str(e))
+            return {"ok": True, "cleared": True, "result": result}
+        return {"ok": True, "cleared": True, "result": None}
+
+    @app.post("/api/pick/remove")
+    async def api_pick_remove(request: Request):
+        uid = auth(request)
+        if not is_owner(uid):
+            raise HTTPException(403, "只有所有者能删除精选")
+        jm_id = worker.known_id(jm_id_of(await body(request)))
+        if not db.pick(jm_id):
+            raise HTTPException(404, "这本还没有上传精选")
+        try:
+            deleted, manual = await worker.remove_pick(jm_id)
+        except JobError as e:
+            raise HTTPException(409, str(e))
+        return {"ok": True, "deleted": deleted, "manual": manual}
 
     # ---- 收藏夹管理 ----
     @app.get("/api/folders")
@@ -415,6 +490,16 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
             db.save_progress(uid, chapter["jm_id"], photo_id, page)
         return {"ok": True}
 
+    @app.post("/api/progress/delete")
+    async def api_progress_delete(request: Request):
+        uid = auth(request)
+        raw_id = jm_id_of(await body(request))
+        jm_id = worker.known_id(raw_id)
+        removed = db.delete_progress(uid, jm_id)
+        if raw_id != jm_id:
+            removed = db.delete_progress(uid, raw_id) or removed
+        return {"ok": True, "removed": removed, "fav": db.is_favorited(uid, jm_id)}
+
     @app.post("/api/settings")
     async def api_settings(request: Request):
         uid = auth(request)
@@ -513,14 +598,29 @@ def create_app(cfg, db, worker, cache, dims_recorder=None, *, lifespan=None) -> 
 
     @app.get("/api/jobs")
     async def api_jobs(request: Request):
-        auth(request)
-        items = [{
-            "id": j["id"], "kind": j["kind"], "jmId": j["jm_id"], "title": title_of(j["jm_id"]),
-            "status": j["status"], "step": j["step"], "error": j["error"], "attempts": j["attempts"],
-            "retryAt": j["run_after"] if j["status"] == "queued" and j["run_after"] > time.time() else 0,
-            "updatedAt": j["updated_at"],
-            "percent": worker.live.get(j["id"], {}).get("percent") if j["status"] == "running" else None,
-        } for j in db.recent_jobs(40)]
+        uid = auth(request)
+        owner = is_owner(uid)
+        now = time.time()
+        seen_failed: set[int] = set()
+        items = []
+        for j in db.recent_jobs(40):
+            jm_id = j["jm_id"]
+            can_retry = False
+            if j["kind"] == "publish" and j["status"] == "failed" and jm_id not in seen_failed:
+                seen_failed.add(jm_id)
+                can_retry = not db.pick(jm_id) and not db.active_job("publish", jm_id)
+            cp_job = (j if j["progress_data"] else db.failed_publish(jm_id)) if can_retry else None
+            blocked, notice = checkpoint_status(cp_job) if cp_job else (False, "")
+            items.append({
+                "id": j["id"], "kind": j["kind"], "jmId": jm_id, "title": title_of(jm_id),
+                "status": j["status"], "step": j["step"], "error": j["error"], "attempts": j["attempts"],
+                "retryAt": j["run_after"] if j["status"] == "queued" and j["run_after"] > now else 0,
+                "updatedAt": j["updated_at"],
+                "percent": worker.live.get(j["id"], {}).get("percent") if j["status"] == "running" else None,
+                "canRetry": can_retry,
+                "checkpointBlocked": blocked if can_retry else False,
+                "checkpointNotice": notice if (can_retry and cp_job and owner) else "",
+            })
         counts = db.job_counts()
         return {"items": items, "queued": counts.get("queued", 0), "running": counts.get("running", 0)}
 

@@ -275,3 +275,46 @@ def test_concurrent_connections_create_one_active_job(db):
     assert sum(created for _, created in results) == 1
     assert {i for i, _ in results} == {db.active_job("publish", 99)["id"]}
     assert len(db.recent_jobs()) == 1
+
+
+def test_delete_progress_preserves_favorites_picks_and_other_users(db):
+    db.upsert_album(album(10))
+    db.upsert_album(album(20))
+    db.add_to_folder(db.default_folder(OWNER), 10)
+    db.save_progress(OWNER, 10, 10, 4)
+    db.save_progress(OWNER, 20, 20, 2)
+    db.add_pick(10, [11], 100, "s1", OWNER)
+    db.add_pick(20, [22], 200, "s2", OWNER)
+    db.add_user(2)
+    db.save_progress(2, 10, 10, 9)
+
+    assert db.delete_progress(OWNER, 20) is True
+    assert db.delete_progress(OWNER, 20) is False
+    assert db.progress(OWNER, 20) is None
+    assert db.pick(20) is not None
+    assert {r["jm_id"] for r in db.shelf(OWNER)} == {10}
+
+    assert db.delete_progress(OWNER, 10) is True
+    assert db.progress(OWNER, 10) is None
+    assert db.is_favorited(OWNER, 10) and db.pick(10) is not None
+    shelf = db.shelf(OWNER)
+    assert len(shelf) == 1 and shelf[0]["jm_id"] == 10 and shelf[0]["p_photo"] is None
+    assert db.progress(2, 10)["page"] == 9
+
+
+def test_latest_publish_job_tracks_most_recent_publish_row(db):
+    assert db.latest_publish_job(10) is None
+    j1, _ = db.add_job("publish", 10, OWNER, None)
+    db.update_job(j1, status="failed", error="err1")
+    assert db.latest_publish_job(10)["id"] == j1
+
+    other, _ = db.add_job("other", 10, OWNER, None)
+    db.update_job(other, status="failed", error="ignore")
+    j2, _ = db.add_job("publish", 20, OWNER, None)
+    db.update_job(j2, status="failed", error="other_book")
+    assert db.latest_publish_job(10)["id"] == j1
+
+    j3, _ = db.add_job("publish", 10, OWNER, None)
+    db.update_job(j3, status="done")
+    latest = db.latest_publish_job(10)
+    assert latest["id"] == j3 and latest["status"] == "done"
